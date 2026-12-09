@@ -1,0 +1,18 @@
+# Environment variables & secrets (never commit these)
+.env
+.env.*
+!.env.example
+
+# Dependencies & build outputs
+node_modules/
+.next/
+dist/
+build/
+__pycache__/
+*.pyc
+.venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/ 
