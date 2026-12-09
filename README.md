@@ -1,2 +1,2 @@
-# dplms-
+# dplms
 DPLMS platform - Team repository
