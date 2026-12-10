@@ -10,7 +10,7 @@ import RiskPrediction from './modules/risk-prediction/Index'
 import AiRoutingMemory from './modules/ai-routing-memory/Index'
 import AiSecurity from './modules/ai-security/Index'
 
-const pages: Record<PageId, () => React.JSX.Element> = {
+const pages: Record<PageId, (props: { role: Role }) => React.JSX.Element> = {
   overview: Overview,
   'teacher-studio': TeacherStudio,
   'alerts-reminders': AlertsReminders,
@@ -30,7 +30,7 @@ export default function App() {
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar role={role} onRoleChange={setRole} />
         <main className="flex-1 overflow-y-auto p-6">
-          <Page />
+          <Page role={role} />
         </main>
       </div>
       <CopilotDrawer />
