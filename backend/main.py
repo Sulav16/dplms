@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from routers import overview
+from routers import copilot, overview
 
 load_dotenv()
 
@@ -28,6 +28,7 @@ app.add_middleware(
 # and filter every query by ctx.institute_id.
 # ---------------------------------------------------------------------------
 app.include_router(overview.router)
+app.include_router(copilot.router, prefix="/api/v1")  # Sulav: Management Copilot
 
 # from routers import teacher_studio       # Kshitiz
 # app.include_router(teacher_studio.router)
@@ -39,8 +40,6 @@ app.include_router(overview.router)
 # app.include_router(ai_routing_memory.router)
 # from routers import ai_security          # Naran
 # app.include_router(ai_security.router)
-# from routers import management_copilot   # Sulav
-# app.include_router(management_copilot.router)
 
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=True)

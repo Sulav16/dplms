@@ -33,7 +33,7 @@ export default function App() {
           <Page role={role} />
         </main>
       </div>
-      <CopilotDrawer />
+      <CopilotDrawer role={role} />
     </div>
   )
 }
