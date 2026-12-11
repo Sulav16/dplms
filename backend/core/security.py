@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from fastapi import Header, HTTPException
 
-ALLOWED_ROLES = {"admin", "teacher", "student"}
+ALLOWED_ROLES = {"admin", "owner", "teacher", "student"}
 
 
 @dataclass

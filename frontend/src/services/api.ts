@@ -15,14 +15,25 @@ export interface OverviewData {
   total_courses: number
 }
 
+export interface CopilotAnswer {
+  answer: string
+  sources_used: string[]
+}
+
 // Default institute until real login exists.
 export const DEFAULT_INSTITUTE_ID = 'SULAV'
 
-async function apiGet<T>(path: string, role: Role = 'admin', instituteId: string = DEFAULT_INSTITUTE_ID): Promise<T> {
+// One helper for every request: adds headers, unwraps { data, error, meta }.
+async function request<T>(path: string, role: string, instituteId: string, options: RequestInit = {}): Promise<T> {
   let res: Response
   try {
     res = await fetch(`${API_URL}${path}`, {
-      headers: { 'X-Institute-Id': instituteId, 'X-User-Role': role },
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Institute-Id': instituteId,
+        'X-User-Role': role,
+      },
     })
   } catch {
     throw new Error(`Cannot reach the backend at ${API_URL}. Is FastAPI running?`)
@@ -36,5 +47,12 @@ async function apiGet<T>(path: string, role: Role = 'admin', instituteId: string
 }
 
 export function getOverview(role: Role = 'admin', instituteId: string = DEFAULT_INSTITUTE_ID) {
-  return apiGet<OverviewData>('/api/v1/overview', role, instituteId)
+  return request<OverviewData>('/api/v1/overview', role, instituteId)
+}
+
+export function askCopilot(question: string, role: string, instituteId: string = DEFAULT_INSTITUTE_ID) {
+  return request<CopilotAnswer>('/api/v1/copilot/ask', role, instituteId, {
+    method: 'POST',
+    body: JSON.stringify({ question }),
+  })
 }
