@@ -32,8 +32,8 @@ app.include_router(copilot.router, prefix="/api/v1")  # Sulav: Management Copilo
 
 # from routers import teacher_studio       # Kshitiz
 # app.include_router(teacher_studio.router)
-# from routers import alerts_reminders     # Karuna
-# app.include_router(alerts_reminders.router)
+from routers import alerts_reminders     # Karuna
+app.include_router(alerts_reminders.router)
 # from routers import risk_prediction      # Suraj
 # app.include_router(risk_prediction.router)
 # from routers import ai_routing_memory    # Bijay
