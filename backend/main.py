@@ -4,6 +4,7 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from routers import ai_routing
 
 from routers import copilot, overview
 
@@ -34,6 +35,7 @@ app.include_router(copilot.router, prefix="/api/v1")  # Sulav: Management Copilo
 # app.include_router(teacher_studio.router)
 from routers import alerts_reminders     # Karuna
 app.include_router(alerts_reminders.router)
+app.include_router(ai_routing.router)
 # from routers import risk_prediction      # Suraj
 # app.include_router(risk_prediction.router)
 # from routers import ai_routing_memory    # Bijay
