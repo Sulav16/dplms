@@ -195,6 +195,35 @@ def get_class_logs(institute_id: str) -> list:
     return res.data
 
 
+def get_alerts_summary(institute_id: str) -> dict:
+    rules_res = (
+        supabase.table("alert_rules")
+        .select("rule_type, label, threshold_value, unit, is_active")
+        .eq("institute_id", institute_id)
+        .limit(20)
+        .execute()
+    )
+    alerts_res = (
+        supabase.table("alerts_reminders")
+        .select("student_name, category, rule_type, status, subject, created_at", count="exact")
+        .eq("institute_id", institute_id)
+        .order("created_at", desc=True)
+        .limit(20)
+        .execute()
+    )
+    counts = {"pending": 0, "approved": 0, "sent": 0, "rejected": 0}
+    for row in alerts_res.data:
+        st = row.get("status")
+        if st in counts:
+            counts[st] += 1
+    return {
+        "rules": rules_res.data,
+        "total_alerts": alerts_res.count or 0,
+        "recent_status_counts": counts,
+        "recent_alerts": alerts_res.data[:10],
+    }
+
+
 def collect_data(institute_id: str) -> tuple[dict, list[str]]:
     """Read each item separately so one missing table does not break the answer."""
     now = datetime.now(NEPAL_TZ)
@@ -210,6 +239,8 @@ def collect_data(institute_id: str) -> tuple[dict, list[str]]:
         ("enrollments", get_enrollments, "enrollments"),
         ("enrollments_per_course", get_enrollments_per_course, "enrollments"),
         ("teacher_class_logs", get_class_logs, "teacher_class_logs"),
+        ("alerts_and_rules", get_alerts_summary, "alerts_reminders"),
+
     ]
     for key, reader, table in readers:
         try:
