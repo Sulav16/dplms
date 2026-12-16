@@ -8,6 +8,7 @@ Usage:
 """
 import os
 import time
+import random
 
 from dotenv import load_dotenv
 from google import genai
@@ -52,16 +53,35 @@ def ask_ai(prompt: str, user_id: str, institute_id: str, feature: str) -> dict:
     text = None
     error = None
 
-    try:
-        response = _get_client().models.generate_content(model=MODEL, contents=prompt)
-        text = response.text
-        usage = response.usage_metadata
-        if usage:
-            input_tokens = usage.prompt_token_count or 0
-            # thinking tokens are billed as output tokens
-            output_tokens = (usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)
-    except Exception as e:
-        error = str(e)
+    for attempt in range(3):
+        try:
+            response = _get_client().models.generate_content(
+                model=MODEL,
+                contents=prompt
+            )
+
+            text = response.text
+            usage = response.usage_metadata
+
+            if usage:
+                input_tokens = usage.prompt_token_count or 0
+                output_tokens = (
+                    (usage.candidates_token_count or 0)
+                    + (usage.thoughts_token_count or 0)
+                )
+
+            error = None
+            break
+
+        except Exception as e:
+            error = str(e)
+
+            if "503" not in error or attempt == 2:
+                break
+
+            delay = (2 ** attempt) + random.uniform(0, 1)
+            print(f"Gemini temporarily unavailable. Retrying in {delay:.1f} seconds...")
+            time.sleep(delay)
 
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     cost = (input_tokens * INPUT_PRICE_PER_M + output_tokens * OUTPUT_PRICE_PER_M) / 1_000_000

@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from routers import copilot, overview
+from routers import copilot, overview, teacher_studio
 
 load_dotenv()
 
@@ -29,7 +29,10 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 app.include_router(overview.router)
 app.include_router(copilot.router, prefix="/api/v1")  # Sulav: Management Copilot
-
+app.include_router(
+    teacher_studio.router,
+    prefix="/api/v1"
+)
 # from routers import teacher_studio       # Kshitiz
 # app.include_router(teacher_studio.router)
 # from routers import alerts_reminders     # Karuna
