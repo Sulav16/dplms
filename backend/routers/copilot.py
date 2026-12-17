@@ -57,17 +57,107 @@ def _month_start() -> datetime:
     return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 
-# --- Placeholders: replace the return value when the shared tables exist ----
-def get_fees_summary(institute_id: str) -> str:
-    return PENDING
+def get_fees_summary(institute_id: str) -> dict:
+    rows = (
+        supabase.table("fees")
+        .select("student_name, amount_due, amount_paid, due_date, status")
+        .eq("institute_id", institute_id)
+        .limit(100)
+        .execute()
+        .data
+        or []
+    )
+    counts = {"paid": 0, "pending": 0, "overdue": 0}
+    total_due = 0.0
+    total_paid = 0.0
+    overdue_students = []
+    for r in rows:
+        st = r.get("status")
+        if st in counts:
+            counts[st] += 1
+        due = float(r.get("amount_due") or 0)
+        paid = float(r.get("amount_paid") or 0)
+        total_due += due
+        total_paid += paid
+        if st == "overdue":
+            overdue_students.append({
+                "student": r.get("student_name"),
+                "balance": round(due - paid, 2),
+                "due_date": r.get("due_date"),
+            })
+    return {
+        "total_records": len(rows),
+        "status_counts": counts,
+        "total_due": round(total_due, 2),
+        "total_paid": round(total_paid, 2),
+        "total_balance": round(total_due - total_paid, 2),
+        "overdue_students": overdue_students,
+        "note": "Demo sample records linked to SULAV profiles",
+    }
 
 
-def get_attendance_summary(institute_id: str) -> str:
-    return PENDING
+def get_attendance_summary(institute_id: str) -> dict:
+    rows = (
+        supabase.table("attendance")
+        .select("student_name, course_title, attendance_date, status")
+        .eq("institute_id", institute_id)
+        .order("attendance_date", desc=True)
+        .limit(200)
+        .execute()
+        .data
+        or []
+    )
+    counts = {"present": 0, "absent": 0, "late": 0}
+    by_student: dict[str, dict[str, int]] = {}
+    for r in rows:
+        st = r.get("status")
+        if st in counts:
+            counts[st] += 1
+        name = r.get("student_name") or "Unknown"
+        by_student.setdefault(name, {"present": 0, "absent": 0, "late": 0})
+        if st in by_student[name]:
+            by_student[name][st] += 1
+    total = sum(counts.values())
+    rate = round((counts["present"] + counts["late"]) / total * 100, 1) if total else 0.0
+    absent_students = [
+        {"student": name, "absent_days": c["absent"]}
+        for name, c in by_student.items()
+        if c["absent"] > 0
+    ]
+    return {
+        "total_records": total,
+        "status_counts": counts,
+        "overall_attendance_rate_pct": rate,
+        "students_with_absences": absent_students[:10],
+        "note": "Demo sample records linked to SULAV profiles",
+    }
 
 
-def get_exam_results_summary(institute_id: str) -> str:
-    return PENDING
+def get_exam_results_summary(institute_id: str) -> dict:
+    rows = (
+        supabase.table("exam_results")
+        .select("student_name, subject, exam_name, score, max_score, exam_date")
+        .eq("institute_id", institute_id)
+        .limit(100)
+        .execute()
+        .data
+        or []
+    )
+    scores = [float(r.get("score") or 0) for r in rows]
+    avg_score = round(sum(scores) / len(scores), 1) if scores else 0.0
+    low_scorers = [
+        {"student": r.get("student_name"), "subject": r.get("subject"), "score": r.get("score")}
+        for r in rows
+        if float(r.get("score") or 0) < 40
+    ]
+    return {
+        "total_records": len(rows),
+        "average_score": avg_score,
+        "highest_score": max(scores) if scores else 0.0,
+        "lowest_score": min(scores) if scores else 0.0,
+        "students_below_40_pct": low_scorers,
+        "note": "Demo sample records linked to SULAV profiles",
+    }
 
 
 # --- Real data from Supabase. Every query filters by institute_id -----------
@@ -240,6 +330,10 @@ def collect_data(institute_id: str) -> tuple[dict, list[str]]:
         ("enrollments_per_course", get_enrollments_per_course, "enrollments"),
         ("teacher_class_logs", get_class_logs, "teacher_class_logs"),
         ("alerts_and_rules", get_alerts_summary, "alerts_reminders"),
+        ("fees", get_fees_summary, "fees"),
+        ("attendance", get_attendance_summary, "attendance"),
+        ("exam_results", get_exam_results_summary, "exam_results"),
+
 
     ]
     for key, reader, table in readers:
@@ -251,9 +345,6 @@ def collect_data(institute_id: str) -> tuple[dict, list[str]]:
             print(f"[copilot] could not read {key}: {e}")
             data[key] = "Could not be loaded"
 
-    data["fees"] = get_fees_summary(institute_id)
-    data["attendance"] = get_attendance_summary(institute_id)
-    data["exam_results"] = get_exam_results_summary(institute_id)
     return data, sources
 
 
