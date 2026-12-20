@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bot, X, Send, Copy, Check, Loader2 } from 'lucide-react'
+import { Bot, X, Send, Copy, Check, Loader2, ShieldCheck } from 'lucide-react'
 import { askCopilot } from '../services/api'
 import type { Role } from '../types'
 
@@ -16,9 +16,9 @@ interface Props {
 }
 
 const QUICK_PROMPTS = [
-  'How many courses & students?',
-  'Recent class logs?',
-  'Aaja ko enrollment kati cha?',
+  'Overdue fees above 5,000?',
+  '75% bhanda kam attendance kasko cha?',
+  'Midterm exam average?',
 ]
 
 export default function CopilotDrawer({ role }: Props) {
@@ -27,14 +27,29 @@ export default function CopilotDrawer({ role }: Props) {
   const [loading, setLoading] = useState(false)
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null)
   const [messages, setMessages] = useState<Message[]>([
-    { from: 'ai', text: 'Ask me about students, instructors, courses, enrollment or class logs in English, Nepali or Roman Nepali.' },
+    {
+      from: 'ai',
+      text: 'Ask about students, fees, attendance, exams, or class logs in English, Roman Nepali, or नेपाली.',
+    },
   ])
   const bottomRef = useRef<HTMLDivElement>(null)
 
-  // Keep the newest message in view.
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, loading])
+
+    useEffect(() => {
+    const onAskEvent = (e: Event) => {
+      const prompt = (e as CustomEvent<string>).detail
+      setOpen(true)
+      if (prompt) {
+        send(prompt)
+      }
+    }
+    window.addEventListener('dplms:ask-copilot', onAskEvent)
+    return () => window.removeEventListener('dplms:ask-copilot', onAskEvent)
+  }, [role, loading])
+
 
   async function send(question: string) {
     const text = question.trim()
@@ -68,50 +83,89 @@ export default function CopilotDrawer({ role }: Props) {
 
   return (
     <>
+      {/* Floating trigger */}
       <button
+        type="button"
         onClick={() => setOpen(true)}
-        className="fixed bottom-6 right-6 z-30 flex items-center gap-2 rounded-full bg-gray-900 px-5 py-3 text-sm font-medium text-white shadow-lg hover:bg-gray-800"
+        className="fixed bottom-5 right-5 z-30 inline-flex items-center gap-2 rounded-full bg-brand px-4.5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-brand/25 transition-all duration-200 hover:-translate-y-0.5 hover:bg-brand-dark hover:shadow-xl cursor-pointer"
       >
-        <Bot size={18} />
-        AI Copilot
+        <Bot size={17} />
+        <span>AI Copilot</span>
       </button>
 
-      {open && <div className="fixed inset-0 z-40 bg-black/20" onClick={() => setOpen(false)} />}
+      {/* Backdrop */}
+      {open && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-900/25 backdrop-blur-[2px] transition-opacity"
+          onClick={() => setOpen(false)}
+        />
+      )}
 
+      {/* Drawer */}
       <aside
-        className={`fixed right-0 top-0 z-50 flex h-full w-full max-w-md flex-col border-l border-line bg-white transition-transform duration-300 ${
+        className={`fixed right-0 top-0 z-50 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl transition-transform duration-300 ease-out ${
           open ? 'translate-x-0' : 'translate-x-full'
         }`}
         aria-hidden={!open}
       >
-        <div className="flex items-center justify-between border-b border-line px-5 py-4">
-          <h2 className="font-semibold">AI Copilot</h2>
-          <button onClick={() => setOpen(false)} aria-label="Close copilot" className="rounded-lg p-1 hover:bg-gray-100">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-soft text-brand">
+              <Bot size={19} />
+            </span>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Management Copilot</h2>
+              <p className="inline-flex items-center gap-1 text-xs font-medium text-slate-500">
+                <ShieldCheck size={12} className="text-brand" />
+                Read-only · Live database
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            aria-label="Close copilot"
+            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+          >
             <X size={18} />
           </button>
         </div>
 
-        <div className="flex-1 space-y-3 overflow-y-auto p-5">
+        {/* Messages */}
+        <div className="flex-1 space-y-4 overflow-y-auto bg-slate-50/50 p-5">
           {messages.map((m, i) => (
-            <div key={i} className={m.from === 'user' ? 'flex justify-end' : 'flex justify-start'}>
+            <div
+              key={i}
+              className={m.from === 'user' ? 'flex justify-end' : 'flex justify-start'}
+            >
               <div
-                className={`max-w-[85%] rounded-xl px-4 py-2 text-sm ${
+                className={`max-w-[88%] rounded-2xl px-4 py-3 text-[15px] leading-relaxed ${
                   m.from === 'user'
-                    ? 'bg-brand text-white'
+                    ? 'rounded-tr-sm bg-slate-900 text-white'
                     : m.isError
-                      ? 'border border-red-200 bg-red-50 text-red-700'
-                      : 'border border-line bg-page'
+                      ? 'rounded-tl-sm border border-red-200 bg-red-50 text-red-700'
+                      : 'rounded-tl-sm border border-slate-200 bg-white text-slate-800 shadow-xs'
                 }`}
               >
                 <p className="whitespace-pre-wrap">{m.text}</p>
                 {m.canCopy && (
-                  <div className="mt-2 flex items-center justify-between gap-3 text-xs text-gray-500">
-                    <span>{m.sources && m.sources.length > 0 ? `Sources: ${m.sources.join(', ')}` : ''}</span>
+                  <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
+                    <span className="truncate font-medium text-brand-dark">
+                      {m.sources && m.sources.length > 0
+                        ? `Sources: ${m.sources.join(', ')}`
+                        : ''}
+                    </span>
                     <button
+                      type="button"
                       onClick={() => copy(m.text, i)}
-                      className="flex items-center gap-1 rounded-md border border-line bg-white px-2 py-1 text-gray-600 hover:bg-gray-50"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-50 cursor-pointer"
                     >
-                      {copiedIndex === i ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedIndex === i ? (
+                        <Check size={12} className="text-brand" />
+                      ) : (
+                        <Copy size={12} />
+                      )}
                       {copiedIndex === i ? 'Copied' : 'Copy'}
                     </button>
                   </div>
@@ -121,22 +175,24 @@ export default function CopilotDrawer({ role }: Props) {
           ))}
 
           {loading && (
-            <div className="flex items-center gap-2 text-sm text-gray-500">
-              <Loader2 size={16} className="animate-spin" />
-              Thinking...
+            <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-600 shadow-xs">
+              <Loader2 size={15} className="animate-spin text-brand" />
+              Checking live records...
             </div>
           )}
           <div ref={bottomRef} />
         </div>
 
-        <div className="border-t border-line p-4">
+        {/* Input */}
+        <div className="border-t border-slate-200 bg-white p-4">
           <div className="mb-3 flex flex-wrap gap-2">
             {QUICK_PROMPTS.map((prompt) => (
               <button
                 key={prompt}
+                type="button"
                 onClick={() => send(prompt)}
                 disabled={loading}
-                className="rounded-full border border-line bg-white px-3 py-1 text-xs text-gray-600 hover:border-brand hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
+                className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand-dark disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
               >
                 {prompt}
               </button>
@@ -148,16 +204,17 @@ export default function CopilotDrawer({ role }: Props) {
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && send(input)}
               disabled={loading}
-              placeholder="Ask in English, Nepali or Roman Nepali"
-              className="flex-1 rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 disabled:bg-gray-50"
+              placeholder="Ask in English, Roman Nepali, or नेपाली"
+              className="flex-1 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-[15px] text-slate-800 placeholder:text-slate-400 outline-none transition-all focus:border-brand focus:bg-white focus:ring-3 focus:ring-brand/15 disabled:bg-slate-100"
             />
             <button
+              type="button"
               onClick={() => send(input)}
               disabled={loading || !input.trim()}
               aria-label="Send"
-              className="rounded-lg bg-brand px-3 text-white hover:bg-brand-dark disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-xl bg-brand text-white transition-colors hover:bg-brand-dark disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
             >
-              <Send size={16} />
+              <Send size={17} />
             </button>
           </div>
         </div>

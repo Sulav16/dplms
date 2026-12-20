@@ -43,7 +43,7 @@ function Reveal({
           observer.disconnect()
         }
       },
-      { threshold: 0.14 }
+      { threshold: 0.15, rootMargin: '0px 0px -80px 0px' }
     )
     observer.observe(el)
     return () => observer.disconnect()
@@ -54,7 +54,9 @@ function Reveal({
       ref={ref}
       style={{ transitionDelay: `${delay}ms` }}
       className={`transition-all duration-700 ease-out will-change-transform ${
-        visible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-5'
+        visible
+          ? 'opacity-100 translate-y-0 scale-100'
+          : 'opacity-0 translate-y-8 scale-[0.98]'
       } ${className}`}
     >
       {children}
@@ -245,59 +247,62 @@ export default function LandingPage({ onEnterApp }: LandingPageProps) {
   return (
     <div className="min-h-screen bg-white text-slate-900">
       {/* Navbar */}
-      <header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
-          <button
-            type="button"
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            className="flex items-center gap-2.5 text-left cursor-pointer"
-          >
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-brand text-white transition-transform duration-200 hover:scale-105">
-              <GraduationCap className="h-5 w-5" />
-            </span>
-            <span className="text-lg font-bold tracking-tight text-slate-900">
-              DP <span className="text-brand">LMS</span>
-            </span>
-          </button>
-
-          <nav className="hidden items-center gap-8 text-[15px] font-medium text-slate-600 md:flex">
-            <a href="#features" className="transition-colors hover:text-slate-900">
-              Features
-            </a>
-            <a href="#how-it-works" className="transition-colors hover:text-slate-900">
-              How it works
-            </a>
-            <a href="#pricing" className="transition-colors hover:text-slate-900">
-              Pricing
-            </a>
-            <a href="#faq" className="transition-colors hover:text-slate-900">
-              FAQ
-            </a>
-          </nav>
-
-          <div className="hidden items-center gap-3 md:flex">
+           {/* Floating Navbar */}
+      <div className="sticky top-3 z-40 px-4">
+        <header className="mx-auto max-w-5xl rounded-full border border-slate-200/80 bg-white/85 px-5 py-2.5 shadow-sm backdrop-blur-md">
+          <div className="flex items-center justify-between">
             <button
               type="button"
-              onClick={() => onEnterApp('overview')}
-              className="group inline-flex items-center gap-2 rounded-full bg-brand px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-brand-dark hover:shadow-sm cursor-pointer"
+              onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+              className="flex items-center gap-2 text-left cursor-pointer"
             >
-              Try the live demo
-              <ArrowRight className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+              <span className="flex h-8 w-8 items-center justify-center rounded-full bg-brand text-white">
+                <GraduationCap className="h-4 w-4" />
+              </span>
+              <span className="text-base font-bold tracking-tight text-slate-900">
+                DP <span className="text-brand">LMS</span>
+              </span>
+            </button>
+
+            <nav className="hidden items-center gap-7 text-sm font-medium text-slate-600 md:flex">
+              <a href="#features" className="transition-colors hover:text-slate-900">
+                Features
+              </a>
+              <a href="#how-it-works" className="transition-colors hover:text-slate-900">
+                How it works
+              </a>
+              <a href="#pricing" className="transition-colors hover:text-slate-900">
+                Pricing
+              </a>
+              <a href="#faq" className="transition-colors hover:text-slate-900">
+                FAQ
+              </a>
+            </nav>
+
+            <div className="hidden items-center md:flex">
+              <button
+                type="button"
+                onClick={() => onEnterApp('overview')}
+                className="group inline-flex items-center gap-1.5 rounded-full bg-brand px-4 py-2 text-sm font-semibold text-white transition-all hover:bg-brand-dark cursor-pointer"
+              >
+                Live demo
+                <ArrowRight className="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              aria-label="Toggle menu"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className="rounded-full p-1.5 text-slate-700 hover:bg-slate-100 md:hidden"
+            >
+              {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
             </button>
           </div>
-
-          <button
-            type="button"
-            aria-label="Toggle menu"
-            onClick={() => setMobileMenuOpen((v) => !v)}
-            className="rounded-lg p-2 text-slate-700 hover:bg-slate-100 md:hidden"
-          >
-            {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-          </button>
-        </div>
+        </header>
 
         {mobileMenuOpen && (
-          <div className="border-t border-slate-200 bg-white px-6 py-4 md:hidden">
+          <div className="mx-auto mt-2 max-w-5xl rounded-2xl border border-slate-200 bg-white p-5 shadow-lg md:hidden">
             <div className="flex flex-col gap-3 text-base font-medium text-slate-700">
               <a href="#features" onClick={() => setMobileMenuOpen(false)}>
                 Features
@@ -325,7 +330,8 @@ export default function LandingPage({ onEnterApp }: LandingPageProps) {
             </div>
           </div>
         )}
-      </header>
+      </div>
+
 
       {/* Hero */}
       <section className="relative overflow-hidden bg-hero-grid">
