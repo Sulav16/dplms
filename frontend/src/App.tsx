@@ -30,8 +30,19 @@ export default function App() {
     const onHashChange = () => {
       setInApp(window.location.hash === '#dashboard')
     }
+    const onNavigateEvent = (e: Event) => {
+      const target = (e as CustomEvent<PageId>).detail
+      if (target) {
+        setPage(target)
+        window.scrollTo({ top: 0 })
+      }
+    }
     window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
+    window.addEventListener('dplms:navigate', onNavigateEvent)
+    return () => {
+      window.removeEventListener('hashchange', onHashChange)
+      window.removeEventListener('dplms:navigate', onNavigateEvent)
+    }
   }, [])
 
   const handleEnterApp = (targetPage: PageId = 'overview') => {
