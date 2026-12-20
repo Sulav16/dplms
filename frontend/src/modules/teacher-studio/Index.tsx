@@ -9,6 +9,8 @@ import {
   FileQuestion,
 } from 'lucide-react'
 
+const API_BASE = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+
 type ToolId = 'lesson-plan' | 'notes' | 'assignment' | 'exam'
 
 const tools = [
@@ -71,7 +73,7 @@ export default function TeacherStudio() {
       setLessonPlan('')
 
       const response = await fetch(
-        'http://127.0.0.1:8000/api/v1/teacher-studio/lesson-plan',
+        `${API_BASE}/api/v1/teacher-studio/lesson-plan`,
         {
           method: 'POST',
           headers: {
@@ -110,7 +112,7 @@ export default function TeacherStudio() {
       setIsGeneratingNotes(true)
       setStudyNotes('')
       const response = await fetch(
-        'http://127.0.0.1:8000/api/v1/teacher-studio/study-notes',
+              `${API_BASE}/api/v1/teacher-studio/study-notes`,
         {
           method: 'POST',
           headers: {
