@@ -11,6 +11,7 @@ import json
 import re
 
 import time
+import threading 
 from concurrent.futures import ThreadPoolExecutor
 
 from datetime import datetime, timedelta, timezone
@@ -23,7 +24,8 @@ from pydantic import BaseModel, Field
 from core.security import Context, get_current_context
 from core.supabase import supabase
 from routers.overview import INSTRUCTOR_ROLE, STUDENT_ROLE, envelope
-from services.ai_service import GROQ_FAST, _call_groq, ask_ai
+from services.ai_service import GROQ_FAST, _call_groq, _log_call, ask_ai
+
 
 
 router = APIRouter(prefix="/copilot", tags=["copilot"])
@@ -41,7 +43,7 @@ TITLE_COLUMN = "title"                  # courses
 ENROLL_COURSE_COLUMN = "course_id"      # enrollments -> courses.id
 CLASS_LOG_ORDER_BY = "created_at"       # teacher_class_logs: newest first
 
-MAX_NAMES = 50
+MAX_NAMES = 15
 MAX_TITLES = 50
 MAX_LOGS = 10
 MAX_THRESHOLD_NAMES = 25                # cap returned names for large institutes
@@ -84,6 +86,40 @@ def _compare(val: float, op: str, target: float) -> bool:
     return False
 
 
+_GROQ_FAST_IN_PER_M = 0.17
+_GROQ_FAST_OUT_PER_M = 0.36
+
+
+def _ask_groq_with_fallback(prompt: str, user_id: str, institute_id: str, feature: str) -> dict:
+    """Fast path via Groq LPU with non-blocking ai_logs write; falls back to Gemini."""
+    groq_model = GROQ_FAST.split(":", 1)[1]
+    t_start = time.perf_counter()
+    try:
+        reply, tokens_in, tokens_out, _ = _call_groq(groq_model, prompt)
+        if not reply:
+            raise ValueError("Empty Groq reply")
+        elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+        cost = (tokens_in * _GROQ_FAST_IN_PER_M + tokens_out * _GROQ_FAST_OUT_PER_M) / 1_000_000
+        row = {
+            "institute_id": institute_id,
+            "user_id": user_id,
+            "feature": feature,
+            "model": GROQ_FAST,
+            "input_tokens": tokens_in,
+            "output_tokens": tokens_out,
+            "estimated_cost_usd": round(cost, 6),
+            "response_time_ms": elapsed_ms,
+            "status": "success",
+            "error_message": None,
+        }
+        # Log in background so Supabase insert adds 0ms to user wait time
+        threading.Thread(target=_log_call, args=(row,), daemon=True).start()
+        return {"ok": True, "text": reply, "error": None}
+    except Exception as groq_err:
+        print(f"[copilot] Groq unavailable for {feature}, falling back to Gemini: {groq_err}")
+        return ask_ai(prompt, user_id=user_id, institute_id=institute_id, feature=feature)
+
+
 # --- Dynamic, allow-listed threshold filter (production pattern) ------------
 def extract_threshold_filter(question: str, institute_id: str, role: str) -> Optional[dict]:
     """Detect if a question asks to filter students by ANY numeric threshold.
@@ -105,27 +141,18 @@ Examples:
 If the QUESTION is NOT a numeric threshold filter (e.g. overall totals, averages, subject comparison, fee reminder drafts, or unrelated requests), return ONLY: null
 
 QUESTION: {question}"""
-
+    
     try:
-        text = ""
-        try:
-            # Fast path: Groq LPU for tiny JSON classification
-            groq_model = GROQ_FAST.split(":", 1)[1]
-            reply, _, _, _ = _call_groq(groq_model, prompt)
-            text = reply or ""
-        except Exception as groq_err:
-            print(f"[copilot] Groq filter unavailable, falling back to Gemini: {groq_err}")
-            res = ask_ai(
-                prompt,
-                user_id=role,
-                institute_id=institute_id,
-                feature="management_copilot_filter",
-            )
-            if not res.get("ok") or not res.get("text"):
-                return None
-            text = res["text"]
+        res = _ask_groq_with_fallback(
+            prompt,
+            user_id=role,
+            institute_id=institute_id,
+            feature="management_copilot_filter",
+        )
+        if not res.get("ok") or not res.get("text"):
+            return None
 
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.IGNORECASE).strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", res["text"].strip(), flags=re.IGNORECASE).strip()
 
         if not raw or raw.lower() == "null":
             return None
@@ -343,12 +370,24 @@ def get_exam_results_summary(institute_id: str) -> dict:
         subj: round(sum(vals) / len(vals), 1)
         for subj, vals in subject_buckets.items()
     }
+    sorted_rows = sorted(rows, key=lambda r: float(r.get("score") or 0), reverse=True)
+    top_students = [
+        {
+            "student": r.get("student_name") or "Unknown",
+            "subject": r.get("subject") or "",
+            "exam": r.get("exam_name") or "",
+            "score": float(r.get("score") or 0),
+            "max_score": float(r.get("max_score") or 100),
+        }
+        for r in sorted_rows[:10]
+    ]
     return {
         "total_records": len(rows),
         "average_score": avg_score,
         "highest_score": max(scores) if scores else 0.0,
         "lowest_score": min(scores) if scores else 0.0,
         "average_by_subject": average_by_subject,
+        "top_students": top_students,
         "note": "Demo sample records linked to SULAV profiles",
     }
 
@@ -576,7 +615,7 @@ RULES:
 12. "today" and "this_month_starts" in DATA give the current date in Nepal. Use them for questions about "today", "this month" or "last 30 days".
 
 DATA (JSON):
-{json.dumps(data, ensure_ascii=False, default=str)}
+{json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)}
 
 QUESTION:
 {question}
@@ -619,16 +658,24 @@ def ask(body: AskRequest, ctx: Context = Depends(get_current_context)):
 
     if threshold_filter:
         data["threshold_result"] = run_threshold_query(ctx.institute_id, threshold_filter)
+        # Shrink prompt ~80%: send only dates + exact threshold_result instead of all 11 tables
+        prompt_data = {
+            "today": data.get("today"),
+            "this_month_starts": data.get("this_month_starts"),
+            "threshold_result": data["threshold_result"],
+        }
+    else:
+        prompt_data = data
 
-    # We have no user id yet (needs real login), so the role is logged as the user.
-    result = ask_ai(
-        build_prompt(question, data),
+    result = _ask_groq_with_fallback(
+        build_prompt(question, prompt_data),
         user_id=ctx.role,
         institute_id=ctx.institute_id,
         feature="management_copilot",
     )
     t2 = time.monotonic()
     print(f"[copilot] prep={t1 - t0:.2f}s ai={t2 - t1:.2f}s total={t2 - t0:.2f}s has_digit={has_digit}")
+
 
     if not result["ok"] or not result["text"]:
         print(f"[copilot] AI call failed: {result['error']}")
