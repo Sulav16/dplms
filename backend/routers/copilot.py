@@ -9,6 +9,10 @@ This feature is READ-ONLY: nothing in this file writes to the database.
 """
 import json
 import re
+
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -19,7 +23,8 @@ from pydantic import BaseModel, Field
 from core.security import Context, get_current_context
 from core.supabase import supabase
 from routers.overview import INSTRUCTOR_ROLE, STUDENT_ROLE, envelope
-from services.ai_service import ask_ai
+from services.ai_service import GROQ_FAST, _call_groq, ask_ai
+
 
 router = APIRouter(prefix="/copilot", tags=["copilot"])
 
@@ -43,9 +48,11 @@ MAX_THRESHOLD_NAMES = 25                # cap returned names for large institute
 MAX_COURSES_FOR_COUNTS = 200            # courses listed in enrollments_per_course
 MAX_ENROLLMENT_ROWS = 10000             # safety cap when counting enrollments
 
-PENDING = "Pending shared table from Karuna"
+_CACHE_TTL_SECONDS = 60
+_DATA_CACHE: dict[str, tuple[float, dict, list[str]]] = {}
 
-# Nepal has no daylight saving, so a fixed UTC+05:45 offset is enough.
+
+
 NEPAL_TZ = timezone(timedelta(hours=5, minutes=45))
 
 
@@ -100,16 +107,26 @@ If the QUESTION is NOT a numeric threshold filter (e.g. overall totals, averages
 QUESTION: {question}"""
 
     try:
-        res = ask_ai(
-            prompt,
-            user_id=role,
-            institute_id=institute_id,
-            feature="management_copilot_filter",
-        )
-        if not res.get("ok") or not res.get("text"):
-            return None
+        text = ""
+        try:
+            # Fast path: Groq LPU for tiny JSON classification
+            groq_model = GROQ_FAST.split(":", 1)[1]
+            reply, _, _, _ = _call_groq(groq_model, prompt)
+            text = reply or ""
+        except Exception as groq_err:
+            print(f"[copilot] Groq filter unavailable, falling back to Gemini: {groq_err}")
+            res = ask_ai(
+                prompt,
+                user_id=role,
+                institute_id=institute_id,
+                feature="management_copilot_filter",
+            )
+            if not res.get("ok") or not res.get("text"):
+                return None
+            text = res["text"]
 
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", res["text"].strip(), flags=re.IGNORECASE).strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.IGNORECASE).strip()
+
         if not raw or raw.lower() == "null":
             return None
 
@@ -490,9 +507,18 @@ def get_alerts_summary(institute_id: str) -> dict:
 
 
 def collect_data(institute_id: str) -> tuple[dict, list[str]]:
-    """Read each item separately so one missing table does not break the answer."""
+    """Read each item in parallel with a 60s per-institute cache so follow-up
+    questions skip Supabase round-trips and one failing table never breaks others."""
+    cached = _DATA_CACHE.get(institute_id)
+    if cached and (time.monotonic() - cached[0]) < _CACHE_TTL_SECONDS:
+        # Return a shallow copy so adding threshold_result never mutates the cache
+        return dict(cached[1]), list(cached[2])
+
     now = datetime.now(NEPAL_TZ)
-    data: dict = {"today": now.strftime("%Y-%m-%d"), "this_month_starts": _month_start().strftime("%Y-%m-%d")}
+    data: dict = {
+        "today": now.strftime("%Y-%m-%d"),
+        "this_month_starts": _month_start().strftime("%Y-%m-%d"),
+    }
     sources: list[str] = []
 
     readers = [
@@ -508,16 +534,25 @@ def collect_data(institute_id: str) -> tuple[dict, list[str]]:
         ("attendance", get_attendance_summary, "attendance"),
         ("exam_results", get_exam_results_summary, "exam_results"),
     ]
-    for key, reader, table in readers:
+
+    def _run_reader(key, reader, table):
         try:
-            data[key] = reader(institute_id)
-            if table not in sources:
-                sources.append(table)
+            return key, reader(institute_id), table, True
         except Exception as e:
             print(f"[copilot] could not read {key}: {e}")
-            data[key] = "Could not be loaded"
+            return key, "Could not be loaded", table, False
 
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda r: _run_reader(*r), readers))
+
+    for key, value, table, ok in results:
+        data[key] = value
+        if ok and table not in sources:
+            sources.append(table)
+
+    _DATA_CACHE[institute_id] = (time.monotonic(), dict(data), list(sources))
     return data, sources
+
 
 
 def build_prompt(question: str, data: dict) -> str:
@@ -529,7 +564,7 @@ RULES:
    - If the QUESTION is in Devanagari Nepali, reply in Devanagari Nepali.
    - If the QUESTION is in English, reply in English.
 2. Use ONLY the numbers and facts in DATA. Never invent or estimate numbers, names, dates, or amounts.
-3. If DATA says "Pending shared table from Karuna" or "Could not be loaded", say that information is not connected yet. Do not guess it.
+3. If DATA says "Could not be loaded", say that information is not available right now. Do not guess it.
 4. If the question asks for a fee reminder, write a clear, polite draft message. Use the student's actual balance and due_date from DATA["fees"]["overdue_students"] if available; otherwise use placeholders like [student name], [amount], [due date].
 5. If DATA contains "threshold_result", answer directly from threshold_result["total_matches"] and threshold_result["matches"] (do not invent extra students or recalculate). If total_matches is 0, clearly say no students match that threshold. If truncated is true, state the exact total_matches and note you are showing the first showing_count names.
 6. If the question asks about exam performance by "batch" and DATA only has "average_by_subject", say clearly that batch-level data is not stored yet and share the subject-wise averages instead.
@@ -566,10 +601,22 @@ def ask(body: AskRequest, ctx: Context = Depends(get_current_context)):
     if not question:
         return JSONResponse(status_code=400, content=envelope(None, error="Question is empty", meta=meta))
 
-    data, sources = collect_data(ctx.institute_id)
+    t0 = time.monotonic()
+    has_digit = any(ch.isdigit() for ch in question)
 
-    # Dynamic threshold filter (only triggers on numeric filter questions)
-    threshold_filter = extract_threshold_filter(question, ctx.institute_id, ctx.role)
+    if has_digit:
+        # Overlap DB fetch and threshold extraction instead of waiting sequentially
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            data_future = pool.submit(collect_data, ctx.institute_id)
+            filter_future = pool.submit(extract_threshold_filter, question, ctx.institute_id, ctx.role)
+            data, sources = data_future.result()
+            threshold_filter = filter_future.result()
+    else:
+        data, sources = collect_data(ctx.institute_id)
+        threshold_filter = None
+
+    t1 = time.monotonic()
+
     if threshold_filter:
         data["threshold_result"] = run_threshold_query(ctx.institute_id, threshold_filter)
 
@@ -580,6 +627,9 @@ def ask(body: AskRequest, ctx: Context = Depends(get_current_context)):
         institute_id=ctx.institute_id,
         feature="management_copilot",
     )
+    t2 = time.monotonic()
+    print(f"[copilot] prep={t1 - t0:.2f}s ai={t2 - t1:.2f}s total={t2 - t0:.2f}s has_digit={has_digit}")
+
     if not result["ok"] or not result["text"]:
         print(f"[copilot] AI call failed: {result['error']}")
         return JSONResponse(
