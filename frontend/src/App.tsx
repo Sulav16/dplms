@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { PageId, Role } from './types'
 import Sidebar from './components/Sidebar'
 import Topbar from './components/Topbar'
 import CopilotDrawer from './components/CopilotDrawer'
+import LandingPage from './pages/LandingPage'
 import Overview from './pages/Overview'
 import TeacherStudio from './modules/teacher-studio/Index'
 import AlertsReminders from './modules/alerts-reminders/Index'
@@ -20,9 +21,40 @@ const pages: Record<PageId, (props: { role: Role }) => React.JSX.Element> = {
 }
 
 export default function App() {
+  const [inApp, setInApp] = useState<boolean>(() => window.location.hash === '#dashboard')
   const [page, setPage] = useState<PageId>('overview')
   const [role, setRole] = useState<Role>('admin')
   const Page = pages[page]
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setInApp(window.location.hash === '#dashboard')
+    }
+    const onNavigateEvent = (e: Event) => {
+      const target = (e as CustomEvent<PageId>).detail
+      if (target) {
+        setPage(target)
+        window.scrollTo({ top: 0 })
+      }
+    }
+    window.addEventListener('hashchange', onHashChange)
+    window.addEventListener('dplms:navigate', onNavigateEvent)
+    return () => {
+      window.removeEventListener('hashchange', onHashChange)
+      window.removeEventListener('dplms:navigate', onNavigateEvent)
+    }
+  }, [])
+
+  const handleEnterApp = (targetPage: PageId = 'overview') => {
+    setPage(targetPage)
+    setInApp(true)
+    window.location.hash = 'dashboard'
+    window.scrollTo({ top: 0 })
+  }
+
+  if (!inApp) {
+    return <LandingPage onEnterApp={handleEnterApp} />
+  }
 
   return (
     <div className="flex h-screen bg-page">
