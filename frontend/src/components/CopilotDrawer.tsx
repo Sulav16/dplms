@@ -56,19 +56,44 @@ export default function CopilotDrawer({ role }: Props) {
     const text = question.trim()
     if (!text || loading) return
 
+    const history = messages
+      .slice(1)
+      .filter((m) => !m.isError && m.text.trim())
+      .slice(-4)
+      .map((m) => ({
+        role: m.from === 'user' ? 'user' : 'assistant',
+        content: m.text.slice(0, 450),
+      }))
+
     setMessages((prev) => [...prev, { from: 'user', text }])
     setInput('')
     setLoading(true)
 
-    let aiIndex = -1
-    let startedStreaming = false
+    let bubbleCreated = false
+    let accumulated = ''
 
-    const ensureAiBubble = (sources?: string[]) => {
-      if (aiIndex !== -1) return
-      setMessages((prev) => {
-        aiIndex = prev.length
-        return [...prev, { from: 'ai', text: '', sources, canCopy: true }]
-      })
+    const updateAiBubble = (content: string, sources?: string[]) => {
+      if (!bubbleCreated) {
+        bubbleCreated = true
+        setLoading(false)
+        setMessages((prev) => [
+          ...prev,
+          { from: 'ai', text: content, sources, canCopy: true },
+        ])
+      } else {
+        setMessages((prev) => {
+          const next = [...prev]
+          const last = next.length - 1
+          if (last >= 0 && next[last].from === 'ai') {
+            next[last] = {
+              ...next[last],
+              text: content,
+              sources: sources ?? next[last].sources,
+            }
+          }
+          return next
+        })
+      }
     }
 
     try {
@@ -79,7 +104,7 @@ export default function CopilotDrawer({ role }: Props) {
           'x-institute-id': 'SULAV',
           'x-user-role': role,
         },
-        body: JSON.stringify({ question: text }),
+        body: JSON.stringify({ question: text, history }),
       })
 
       if (!resp.ok || !resp.body) {
@@ -115,43 +140,18 @@ export default function CopilotDrawer({ role }: Props) {
             streamSources = payload.sources
           }
           if (payload.chunk) {
-            if (!startedStreaming) {
-              startedStreaming = true
-              setLoading(false)
-            }
-            ensureAiBubble(streamSources)
-            setMessages((prev) => {
-              const next = [...prev]
-              const target = next[aiIndex]
-              if (target) {
-                next[aiIndex] = {
-                  ...target,
-                  text: target.text + payload.chunk,
-                  sources: streamSources ?? target.sources,
-                }
-              }
-              return next
-            })
+            accumulated += payload.chunk
+            updateAiBubble(accumulated, streamSources)
           }
           if (payload.error) {
-            if (!startedStreaming) {
+            if (!bubbleCreated) {
               setMessages((prev) => [
                 ...prev,
                 { from: 'ai', text: payload.error, isError: true },
               ])
             } else {
-              ensureAiBubble(streamSources)
-              setMessages((prev) => {
-                const next = [...prev]
-                const target = next[aiIndex]
-                if (target) {
-                  next[aiIndex] = {
-                    ...target,
-                    text: `${target.text}\n\n(${payload.error})`,
-                  }
-                }
-                return next
-              })
+              accumulated = `${accumulated}\n\n(${payload.error})`
+              updateAiBubble(accumulated, streamSources)
             }
           }
         }
@@ -163,6 +163,7 @@ export default function CopilotDrawer({ role }: Props) {
       setLoading(false)
     }
   }
+
 
 
   async function copy(text: string, index: number) {
