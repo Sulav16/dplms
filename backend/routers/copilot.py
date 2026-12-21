@@ -9,10 +9,14 @@ This feature is READ-ONLY: nothing in this file writes to the database.
 """
 import json
 import re
+import os
+import httpx
+
 
 import time
 import threading 
 from concurrent.futures import ThreadPoolExecutor
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -685,3 +689,153 @@ def ask(body: AskRequest, ctx: Context = Depends(get_current_context)):
         )
 
     return envelope({"answer": result["text"], "sources_used": sources}, meta=meta)
+
+
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+@router.post("/ask-stream")
+def ask_stream(body: AskRequest, ctx: Context = Depends(get_current_context)):
+    meta = {"institute_id": ctx.institute_id}
+
+    if ctx.role not in ALLOWED_ROLES:
+        return JSONResponse(
+            status_code=403,
+            content=envelope(None, error="Only admins and owners can use the Management Copilot", meta=meta),
+        )
+
+    question = body.question.strip()
+    if not question:
+        return JSONResponse(status_code=400, content=envelope(None, error="Question is empty", meta=meta))
+
+    t0 = time.monotonic()
+    has_digit = any(ch.isdigit() for ch in question)
+
+    if has_digit:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            data_future = pool.submit(collect_data, ctx.institute_id)
+            filter_future = pool.submit(extract_threshold_filter, question, ctx.institute_id, ctx.role)
+            data, sources = data_future.result()
+            threshold_filter = filter_future.result()
+    else:
+        data, sources = collect_data(ctx.institute_id)
+        threshold_filter = None
+
+    if threshold_filter:
+        data["threshold_result"] = run_threshold_query(ctx.institute_id, threshold_filter)
+        prompt_data = {
+            "today": data.get("today"),
+            "this_month_starts": data.get("this_month_starts"),
+            "threshold_result": data["threshold_result"],
+        }
+    else:
+        prompt_data = data
+
+    prompt = build_prompt(question, prompt_data)
+    groq_model = GROQ_FAST.split(":", 1)[1]
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+
+    def event_stream():
+        yield _sse({"sources": sources})
+        emitted_any = False
+        t_ai = time.perf_counter()
+        tokens_in = 0
+        tokens_out = 0
+
+        try:
+            if not api_key:
+                raise RuntimeError("GROQ_API_KEY not set")
+
+            timeout = httpx.Timeout(connect=5.0, read=25.0, write=10.0, pool=5.0)
+            payload = {
+                "model": groq_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+
+            with httpx.Client(timeout=timeout) as client:
+                with client.stream(
+                    "POST",
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers=headers,
+                    json=payload,
+                ) as resp:
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"Groq HTTP {resp.status_code}")
+
+                    for line in resp.iter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        try:
+                            event = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+
+                        usage = event.get("usage")
+                        if usage:
+                            tokens_in = int(usage.get("prompt_tokens") or 0)
+                            tokens_out = int(usage.get("completion_tokens") or 0)
+
+                        choices = event.get("choices") or []
+                        if choices:
+                            delta = (choices[0].get("delta") or {}).get("content")
+                            if delta:
+                                emitted_any = True
+                                yield _sse({"chunk": delta})
+
+            elapsed_ms = int((time.perf_counter() - t_ai) * 1000)
+            cost = (tokens_in * _GROQ_FAST_IN_PER_M + tokens_out * _GROQ_FAST_OUT_PER_M) / 1_000_000
+            row = {
+                "institute_id": ctx.institute_id,
+                "user_id": ctx.role,
+                "feature": "management_copilot",
+                "model": GROQ_FAST,
+                "input_tokens": tokens_in,
+                "output_tokens": tokens_out,
+                "estimated_cost_usd": round(cost, 6),
+                "response_time_ms": elapsed_ms,
+                "status": "success",
+                "error_message": None,
+            }
+            threading.Thread(target=_log_call, args=(row,), daemon=True).start()
+            print(f"[copilot-stream] total={time.monotonic() - t0:.2f}s model=groq has_digit={has_digit}")
+            yield _sse({"done": True})
+
+        except Exception as err:
+            if not emitted_any:
+                # Failed before first word -> clean silent fallback to Gemini (ask_ai logs itself)
+                print(f"[copilot-stream] Groq failed before chunk 1, falling back to Gemini: {err}")
+                res = ask_ai(
+                    prompt,
+                    user_id=ctx.role,
+                    institute_id=ctx.institute_id,
+                    feature="management_copilot",
+                )
+                if res.get("ok") and res.get("text"):
+                    yield _sse({"chunk": res["text"]})
+                else:
+                    yield _sse({"error": "The AI could not answer right now. Please try again."})
+                yield _sse({"done": True})
+            else:
+                # Connection dropped mid-stream -> keep partial text and note interruption
+                print(f"[copilot-stream] interrupted mid-stream: {err}")
+                yield _sse({"error": "Response interrupted — please try again."})
+                yield _sse({"done": True})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

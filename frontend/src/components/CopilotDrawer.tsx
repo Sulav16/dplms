@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Bot, X, Send, Copy, Check, Loader2, ShieldCheck } from 'lucide-react'
-import { askCopilot } from '../services/api'
 import type { Role } from '../types'
+
+const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '')
 
 interface Message {
   from: 'user' | 'ai'
@@ -51,18 +52,110 @@ export default function CopilotDrawer({ role }: Props) {
   }, [role, loading])
 
 
-  async function send(question: string) {
+   async function send(question: string) {
     const text = question.trim()
     if (!text || loading) return
+
     setMessages((prev) => [...prev, { from: 'user', text }])
     setInput('')
     setLoading(true)
+
+    let aiIndex = -1
+    let startedStreaming = false
+
+    const ensureAiBubble = (sources?: string[]) => {
+      if (aiIndex !== -1) return
+      setMessages((prev) => {
+        aiIndex = prev.length
+        return [...prev, { from: 'ai', text: '', sources, canCopy: true }]
+      })
+    }
+
     try {
-      const result = await askCopilot(text, role)
-      setMessages((prev) => [
-        ...prev,
-        { from: 'ai', text: result.answer, sources: result.sources_used, canCopy: true },
-      ])
+      const resp = await fetch(`${API_BASE}/api/v1/copilot/ask-stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-institute-id': 'SULAV',
+          'x-user-role': role,
+        },
+        body: JSON.stringify({ question: text }),
+      })
+
+      if (!resp.ok || !resp.body) {
+        let msg = `Request failed (${resp.status})`
+        try {
+          const errJson = await resp.json()
+          if (errJson?.error) msg = errJson.error
+        } catch {
+          // keep default message
+        }
+        throw new Error(msg)
+      }
+
+      const reader = resp.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let streamSources: string[] | undefined
+
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+
+        buffer += decoder.decode(value, { stream: true })
+        const events = buffer.split('\n\n')
+        buffer = events.pop() || ''
+
+        for (const ev of events) {
+          const line = ev.trim()
+          if (!line.startsWith('data:')) continue
+          const payload = JSON.parse(line.slice(5).trim())
+
+          if (payload.sources) {
+            streamSources = payload.sources
+          }
+          if (payload.chunk) {
+            if (!startedStreaming) {
+              startedStreaming = true
+              setLoading(false)
+            }
+            ensureAiBubble(streamSources)
+            setMessages((prev) => {
+              const next = [...prev]
+              const target = next[aiIndex]
+              if (target) {
+                next[aiIndex] = {
+                  ...target,
+                  text: target.text + payload.chunk,
+                  sources: streamSources ?? target.sources,
+                }
+              }
+              return next
+            })
+          }
+          if (payload.error) {
+            if (!startedStreaming) {
+              setMessages((prev) => [
+                ...prev,
+                { from: 'ai', text: payload.error, isError: true },
+              ])
+            } else {
+              ensureAiBubble(streamSources)
+              setMessages((prev) => {
+                const next = [...prev]
+                const target = next[aiIndex]
+                if (target) {
+                  next[aiIndex] = {
+                    ...target,
+                    text: `${target.text}\n\n(${payload.error})`,
+                  }
+                }
+                return next
+              })
+            }
+          }
+        }
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : 'Something went wrong'
       setMessages((prev) => [...prev, { from: 'ai', text: message, isError: true }])
@@ -70,6 +163,7 @@ export default function CopilotDrawer({ role }: Props) {
       setLoading(false)
     }
   }
+
 
   async function copy(text: string, index: number) {
     try {
