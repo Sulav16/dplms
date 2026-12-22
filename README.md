@@ -9,7 +9,8 @@ Unified React + FastAPI + Supabase platform for the DigitalPathshala LMS (DPLMS)
 - **Frontend:** React + Vite + TypeScript + Tailwind CSS (`frontend/`)
 - **Backend:** Python FastAPI + Uvicorn (`backend/`)
 - **Database:** Centralized Supabase (PostgreSQL)
-- **AI Layer:** Google Gemini (`gemini-2.5-flash`)
+- **AI Layer:** Groq (`openai/gpt-oss-20b` fast tier, `openai/gpt-oss-120b` smart tier) and Google Gemini (`gemini-3.5-flash-lite` default/fallback, `gemini-3.5-flash`, `gemini-3.6-flash`)
+
 
 ## Local Setup
 
