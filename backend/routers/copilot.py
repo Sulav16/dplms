@@ -313,6 +313,7 @@ def get_fees_summary(institute_id: str) -> dict:
                 "balance": round(due - paid, 2),
                 "due_date": r.get("due_date"),
             })
+    overdue_students.sort(key=lambda x: (-x["balance"], x["due_date"] or "", x["student"] or ""))
     return {
         "total_records": len(rows),
         "status_counts": counts,
@@ -320,8 +321,10 @@ def get_fees_summary(institute_id: str) -> dict:
         "total_paid": round(total_paid, 2),
         "total_balance": round(total_due - total_paid, 2),
         "overdue_students": overdue_students,
+        "top_overdue_fees": overdue_students[:10],
         "note": "Demo sample records linked to SULAV profiles",
     }
+
 
 
 def get_attendance_summary(institute_id: str) -> dict:
@@ -347,16 +350,30 @@ def get_attendance_summary(institute_id: str) -> dict:
             by_student[name][st] += 1
     total = sum(counts.values())
     rate = round((counts["present"] + counts["late"]) / total * 100, 1) if total else 0.0
+    student_rates = []
+    for name, c in by_student.items():
+        s_total = c["present"] + c["absent"] + c["late"]
+        if s_total == 0:
+            continue
+        pct = round((c["present"] + c["late"]) / s_total * 100, 1)
+        student_rates.append({
+            "student": name,
+            "attendance_pct": pct,
+            "absent_days": c["absent"],
+            "total_days": s_total,
+        })
+    student_rates.sort(key=lambda x: (x["attendance_pct"], -x["absent_days"], x["student"]))
     absent_students = [
-        {"student": name, "absent_days": c["absent"]}
-        for name, c in by_student.items()
-        if c["absent"] > 0
+        {"student": s["student"], "absent_days": s["absent_days"]}
+        for s in student_rates
+        if s["absent_days"] > 0
     ]
     return {
         "total_records": total,
         "status_counts": counts,
         "overall_attendance_rate_pct": rate,
         "students_with_absences": absent_students[:10],
+        "lowest_attendance": student_rates[:10],
         "note": "Demo sample records linked to SULAV profiles",
     }
 
@@ -382,16 +399,16 @@ def get_exam_results_summary(institute_id: str) -> dict:
         for subj, vals in subject_buckets.items()
     }
     sorted_rows = sorted(rows, key=lambda r: float(r.get("score") or 0), reverse=True)
-    top_students = [
-        {
+    def _fmt(r: dict) -> dict:
+        return {
             "student": r.get("student_name") or "Unknown",
             "subject": r.get("subject") or "",
             "exam": r.get("exam_name") or "",
             "score": float(r.get("score") or 0),
             "max_score": float(r.get("max_score") or 100),
         }
-        for r in sorted_rows[:10]
-    ]
+    top_students = [_fmt(r) for r in sorted_rows[:10]]
+    bottom_students = [_fmt(r) for r in sorted_rows[-10:][::-1]]
     return {
         "total_records": len(rows),
         "average_score": avg_score,
@@ -399,6 +416,7 @@ def get_exam_results_summary(institute_id: str) -> dict:
         "lowest_score": min(scores) if scores else 0.0,
         "average_by_subject": average_by_subject,
         "top_students": top_students,
+        "bottom_students": bottom_students,
         "note": "Demo sample records linked to SULAV profiles",
     }
 
@@ -627,7 +645,7 @@ RULES:
 1. Keep replies short and easy to scan. Do NOT use **bold**, ## headings, or --- dividers. When listing 3 or more students, items, or reminder messages, put each one on its own numbered line (1., 2., 3.) with a blank line before the list.
 2. Use ONLY the numbers and facts in DATA. Never invent or estimate numbers, names, dates, or amounts.
 3. If DATA says "Could not be loaded", say that information is not available right now. Do not guess it.
-4. Match the user's exact language and script for the ENTIRE reply—do not mix Roman Nepali into a Devanagari reply. For Roman Nepali, use natural everyday Nepali ("tapai ko", "kripaya chito bhuktani garidinu hos", "niyamit class join garnu hos")—never Hindi words like "aapko", "jaldi", or "₹". Format money cleanly as Rs. 15,000 or Rs. 175,000 (drop trailing .0).
+4. Match the language and script of ONLY the current QUESTION for the ENTIRE reply—NEVER inherit the language of earlier turns in conversation history. If the current QUESTION is in English, reply 100% in English even if previous messages were in Nepali or Roman Nepali. Do not mix Roman Nepali into a Devanagari reply. For Roman Nepali, use natural everyday Nepali ("tapai ko", "kripaya chito bhuktani garidinu hos", "niyamit class join garnu hos")—never Hindi words like "aapko", "jaldi", or "₹". Format money cleanly as Rs. 15,000 or Rs. 175,000 (drop trailing .0).
 5. If DATA contains "threshold_result", answer directly from threshold_result["total_matches"] and threshold_result["matches"] (do not invent extra students or recalculate). If total_matches is 0, clearly say no students match that threshold. If truncated is true, state the exact total_matches and note you are showing the first showing_count names.
 6. If the question asks about exam performance by "batch" and DATA only has "average_by_subject", say clearly that batch-level data is not stored yet and share the subject-wise averages instead.
 7. Keep the answer short, natural, and grammatically accurate. Output plain text without markdown formatting (**bold**, ---, or bullet asterisks).

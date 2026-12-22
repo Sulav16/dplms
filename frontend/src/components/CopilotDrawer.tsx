@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bot, X, Send, Copy, Check, Loader2, ShieldCheck } from 'lucide-react'
 import type { Role } from '../types'
+import { Bot, X, Send, Copy, Check, Loader2, ShieldCheck, Download, FileText, Printer } from 'lucide-react'
+
 
 const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '')
 
@@ -21,6 +22,80 @@ const QUICK_PROMPTS = [
   '75% bhanda kam attendance kasko cha?',
   'Midterm exam average?',
 ]
+
+const WEEKLY_BRIEF_PROMPT =
+  'Give a concise Weekly Principal Brief for SULAV: total students, new enrollments, overdue fees count and total balance, overall attendance %, lowest 3 attendance students, and top/bottom 3 exam scores. Use clean numbered lines. Reply strictly in English.'
+
+const MONTHLY_BRIEF_PROMPT =
+  'Give a concise Monthly Institute Brief for SULAV: total students, new students this month, courses and enrollments, fee collection vs overdue balance, attendance rate, exam average by subject, and instructor class-log activity. Use clean numbered lines. Reply strictly in English.'
+
+
+function downloadCsvFromText(text: string) {
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => /^\d+[.)]\s+/.test(l))
+  if (lines.length === 0) return
+
+  const escapeCsv = (val: string) => `"${val.replace(/"/g, '""')}"`
+  const rows = [
+    '#,Entry',
+    ...lines.map((line, idx) => `${idx + 1},${escapeCsv(line.replace(/^\d+[.)]\s+/, ''))}`),
+  ]
+  const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `dplms-copilot-${new Date().toISOString().slice(0, 10)}.csv`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function hasListItems(text: string) {
+  return /^\d+[.)]\s+/m.test(text)
+}
+
+function printBrief(text: string) {
+  const win = window.open('', '_blank', 'width=800,height=900')
+  if (!win) return
+  const escaped = text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+  const dateStr = new Date().toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  })
+  win.document.write(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>DPLMS Report - ${dateStr}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 40px; color: #1f2937; max-width: 720px; margin: 0 auto; }
+    .header { border-bottom: 3px solid #0E6B47; padding-bottom: 12px; margin-bottom: 24px; }
+    .brand { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #0E6B47; }
+    h1 { margin: 4px 0 4px; font-size: 22px; color: #0f172a; }
+    .date { font-size: 12px; color: #64748b; }
+    pre { white-space: pre-wrap; font-family: inherit; font-size: 14px; line-height: 1.65; margin: 0; }
+    @media print { body { padding: 20px; } }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">DPLMS · Management Copilot Report</div>
+    <h1>Institute Summary</h1>
+    <div class="date">Generated on ${dateStr} · SULAV</div>
+  </div>
+  <pre>${escaped}</pre>
+</body>
+</html>`)
+  win.document.close()
+  win.focus()
+  win.print()
+}
+
 
 export default function CopilotDrawer({ role }: Props) {
   const [open, setOpen] = useState(false)
@@ -243,31 +318,54 @@ export default function CopilotDrawer({ role }: Props) {
                       : 'rounded-tl-sm border border-slate-200 bg-white text-slate-800 shadow-xs'
                 }`}
               >
-                <p className="whitespace-pre-wrap">{m.text}</p>
-                {m.canCopy && (
-                  <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
-                    <span className="truncate font-medium text-brand-dark">
+                               <p className="whitespace-pre-wrap">{m.text}</p>
+                             {m.canCopy && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
+                    <span className="max-w-[160px] truncate font-medium text-brand-dark">
                       {m.sources && m.sources.length > 0
                         ? `Sources: ${m.sources.join(', ')}`
                         : ''}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => copy(m.text, i)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-50 cursor-pointer"
-                    >
-                      {copiedIndex === i ? (
-                        <Check size={12} className="text-brand" />
-                      ) : (
-                        <Copy size={12} />
+                    <div className="flex items-center gap-1.5">
+                      {hasListItems(m.text) && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => downloadCsvFromText(m.text)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand-dark cursor-pointer"
+                          >
+                            <Download size={12} />
+                            CSV
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => printBrief(m.text)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand-dark cursor-pointer"
+                          >
+                            <Printer size={12} />
+                            PDF
+                          </button>
+                        </>
                       )}
-                      {copiedIndex === i ? 'Copied' : 'Copy'}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => copy(m.text, i)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {copiedIndex === i ? (
+                          <Check size={12} className="text-brand" />
+                        ) : (
+                          <Copy size={12} />
+                        )}
+                        {copiedIndex === i ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
             </div>
           ))}
+
 
           {loading && (
             <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-600 shadow-xs">
@@ -279,7 +377,27 @@ export default function CopilotDrawer({ role }: Props) {
         </div>
 
         {/* Input */}
-        <div className="border-t border-slate-200 bg-white p-4">
+               <div className="border-t border-slate-200 bg-white p-4">
+          <div className="mb-2 flex gap-2">
+            <button
+              type="button"
+              onClick={() => send(WEEKLY_BRIEF_PROMPT)}
+              disabled={loading}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-brand/30 bg-brand-soft px-3 py-1.5 text-xs font-semibold text-brand-dark transition-colors hover:bg-brand hover:text-white disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+            >
+              <FileText size={13} />
+              Weekly Brief
+            </button>
+            <button
+              type="button"
+              onClick={() => send(MONTHLY_BRIEF_PROMPT)}
+              disabled={loading}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand-dark disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+            >
+              <FileText size={13} />
+              Monthly Brief
+            </button>
+          </div>
           <div className="mb-3 flex flex-wrap gap-2">
             {QUICK_PROMPTS.map((prompt) => (
               <button
@@ -293,6 +411,7 @@ export default function CopilotDrawer({ role }: Props) {
               </button>
             ))}
           </div>
+
           <div className="flex gap-2">
             <input
               value={input}
