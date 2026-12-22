@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Role } from '../types'
-import { Bot, X, Send, Copy, Check, Loader2, ShieldCheck, Download, FileText } from 'lucide-react'
+import { Bot, X, Send, Copy, Check, Loader2, ShieldCheck, Download, FileText, Printer } from 'lucide-react'
 
 
 const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '')
@@ -24,10 +24,11 @@ const QUICK_PROMPTS = [
 ]
 
 const WEEKLY_BRIEF_PROMPT =
-  'Give a concise Weekly Principal Brief for SULAV: total students, new enrollments, overdue fees count and total balance, overall attendance %, lowest 3 attendance students, and top/bottom 3 exam scores. Use clean numbered lines.'
+  'Give a concise Weekly Principal Brief for SULAV: total students, new enrollments, overdue fees count and total balance, overall attendance %, lowest 3 attendance students, and top/bottom 3 exam scores. Use clean numbered lines. Reply strictly in English.'
 
 const MONTHLY_BRIEF_PROMPT =
-  'Give a concise Monthly Institute Brief for SULAV: total students, new students this month, courses and enrollments, fee collection vs overdue balance, attendance rate, exam average by subject, and instructor class-log activity. Use clean numbered lines.'
+  'Give a concise Monthly Institute Brief for SULAV: total students, new students this month, courses and enrollments, fee collection vs overdue balance, attendance rate, exam average by subject, and instructor class-log activity. Use clean numbered lines. Reply strictly in English.'
+
 
 function downloadCsvFromText(text: string) {
   const lines = text
@@ -53,6 +54,48 @@ function downloadCsvFromText(text: string) {
 function hasListItems(text: string) {
   return /^\d+[.)]\s+/m.test(text)
 }
+
+function printBrief(text: string) {
+  const win = window.open('', '_blank', 'width=800,height=900')
+  if (!win) return
+  const escaped = text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+  const dateStr = new Date().toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  })
+  win.document.write(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>DPLMS Report - ${dateStr}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 40px; color: #1f2937; max-width: 720px; margin: 0 auto; }
+    .header { border-bottom: 3px solid #0E6B47; padding-bottom: 12px; margin-bottom: 24px; }
+    .brand { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #0E6B47; }
+    h1 { margin: 4px 0 4px; font-size: 22px; color: #0f172a; }
+    .date { font-size: 12px; color: #64748b; }
+    pre { white-space: pre-wrap; font-family: inherit; font-size: 14px; line-height: 1.65; margin: 0; }
+    @media print { body { padding: 20px; } }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">DPLMS · Management Copilot Report</div>
+    <h1>Institute Summary</h1>
+    <div class="date">Generated on ${dateStr} · SULAV</div>
+  </div>
+  <pre>${escaped}</pre>
+</body>
+</html>`)
+  win.document.close()
+  win.focus()
+  win.print()
+}
+
 
 export default function CopilotDrawer({ role }: Props) {
   const [open, setOpen] = useState(false)
@@ -276,23 +319,33 @@ export default function CopilotDrawer({ role }: Props) {
                 }`}
               >
                                <p className="whitespace-pre-wrap">{m.text}</p>
-                {m.canCopy && (
+                             {m.canCopy && (
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
-                    <span className="max-w-[180px] truncate font-medium text-brand-dark">
+                    <span className="max-w-[160px] truncate font-medium text-brand-dark">
                       {m.sources && m.sources.length > 0
                         ? `Sources: ${m.sources.join(', ')}`
                         : ''}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {hasListItems(m.text) && (
-                        <button
-                          type="button"
-                          onClick={() => downloadCsvFromText(m.text)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand-dark cursor-pointer"
-                        >
-                          <Download size={12} />
-                          CSV
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => downloadCsvFromText(m.text)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand-dark cursor-pointer"
+                          >
+                            <Download size={12} />
+                            CSV
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => printBrief(m.text)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand-dark cursor-pointer"
+                          >
+                            <Printer size={12} />
+                            PDF
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"

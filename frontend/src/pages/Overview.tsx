@@ -66,17 +66,32 @@ const QUICK_MODULES: {
   },
 ]
 
+const OVERVIEW_CACHE_TTL_MS = 60_000
+const overviewCache: Record<string, { data: OverviewData; ts: number }> = {}
+
 export default function Overview({ role }: Props) {
-  const [data, setData] = useState<OverviewData | null>(null)
-  const [loading, setLoading] = useState(true)
+  const cached = overviewCache[role]
+  const isFresh = cached && Date.now() - cached.ts < OVERVIEW_CACHE_TTL_MS
+
+  const [data, setData] = useState<OverviewData | null>(cached?.data ?? null)
+  const [loading, setLoading] = useState(!isFresh)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
+    const hit = overviewCache[role]
+    if (hit && Date.now() - hit.ts < OVERVIEW_CACHE_TTL_MS) {
+      setData(hit.data)
+      setError(null)
+      setLoading(false)
+      return
+    }
+
     let cancelled = false
     setLoading(true)
     getOverview(role)
       .then((d) => {
         if (!cancelled) {
+          overviewCache[role] = { data: d, ts: Date.now() }
           setData(d)
           setError(null)
         }
@@ -91,6 +106,7 @@ export default function Overview({ role }: Props) {
       cancelled = true
     }
   }, [role])
+
 
   const openCopilot = (prompt = '') => {
     window.dispatchEvent(new CustomEvent('dplms:ask-copilot', { detail: prompt }))
