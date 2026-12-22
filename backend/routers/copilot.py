@@ -313,6 +313,7 @@ def get_fees_summary(institute_id: str) -> dict:
                 "balance": round(due - paid, 2),
                 "due_date": r.get("due_date"),
             })
+    overdue_students.sort(key=lambda x: (-x["balance"], x["due_date"] or "", x["student"] or ""))
     return {
         "total_records": len(rows),
         "status_counts": counts,
@@ -320,8 +321,10 @@ def get_fees_summary(institute_id: str) -> dict:
         "total_paid": round(total_paid, 2),
         "total_balance": round(total_due - total_paid, 2),
         "overdue_students": overdue_students,
+        "top_overdue_fees": overdue_students[:10],
         "note": "Demo sample records linked to SULAV profiles",
     }
+
 
 
 def get_attendance_summary(institute_id: str) -> dict:
@@ -347,16 +350,30 @@ def get_attendance_summary(institute_id: str) -> dict:
             by_student[name][st] += 1
     total = sum(counts.values())
     rate = round((counts["present"] + counts["late"]) / total * 100, 1) if total else 0.0
+    student_rates = []
+    for name, c in by_student.items():
+        s_total = c["present"] + c["absent"] + c["late"]
+        if s_total == 0:
+            continue
+        pct = round((c["present"] + c["late"]) / s_total * 100, 1)
+        student_rates.append({
+            "student": name,
+            "attendance_pct": pct,
+            "absent_days": c["absent"],
+            "total_days": s_total,
+        })
+    student_rates.sort(key=lambda x: (x["attendance_pct"], -x["absent_days"], x["student"]))
     absent_students = [
-        {"student": name, "absent_days": c["absent"]}
-        for name, c in by_student.items()
-        if c["absent"] > 0
+        {"student": s["student"], "absent_days": s["absent_days"]}
+        for s in student_rates
+        if s["absent_days"] > 0
     ]
     return {
         "total_records": total,
         "status_counts": counts,
         "overall_attendance_rate_pct": rate,
         "students_with_absences": absent_students[:10],
+        "lowest_attendance": student_rates[:10],
         "note": "Demo sample records linked to SULAV profiles",
     }
 
@@ -382,16 +399,16 @@ def get_exam_results_summary(institute_id: str) -> dict:
         for subj, vals in subject_buckets.items()
     }
     sorted_rows = sorted(rows, key=lambda r: float(r.get("score") or 0), reverse=True)
-    top_students = [
-        {
+    def _fmt(r: dict) -> dict:
+        return {
             "student": r.get("student_name") or "Unknown",
             "subject": r.get("subject") or "",
             "exam": r.get("exam_name") or "",
             "score": float(r.get("score") or 0),
             "max_score": float(r.get("max_score") or 100),
         }
-        for r in sorted_rows[:10]
-    ]
+    top_students = [_fmt(r) for r in sorted_rows[:10]]
+    bottom_students = [_fmt(r) for r in sorted_rows[-10:][::-1]]
     return {
         "total_records": len(rows),
         "average_score": avg_score,
@@ -399,6 +416,7 @@ def get_exam_results_summary(institute_id: str) -> dict:
         "lowest_score": min(scores) if scores else 0.0,
         "average_by_subject": average_by_subject,
         "top_students": top_students,
+        "bottom_students": bottom_students,
         "note": "Demo sample records linked to SULAV profiles",
     }
 
