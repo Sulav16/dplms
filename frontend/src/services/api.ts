@@ -56,3 +56,34 @@ export function askCopilot(question: string, role: string, instituteId: string =
     body: JSON.stringify({ question }),
   })
 }
+
+export type OverviewMetric = 'students' | 'instructors' | 'courses'
+
+export interface OverviewDetailItem {
+  id: string
+  name: string
+  detail: string
+}
+
+export interface OverviewDetailsData {
+  metric: OverviewMetric
+  items: OverviewDetailItem[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export function getOverviewDetails(
+  metric: OverviewMetric,
+  role: Role,
+  options: { search?: string; limit?: number; offset?: number } = {},
+  instituteId = DEFAULT_INSTITUTE_ID
+) {
+  const params = new URLSearchParams({
+    metric,
+    limit: String(options.limit ?? 50),
+    offset: String(options.offset ?? 0),
+  })
+  if (options.search?.trim()) params.set('search', options.search.trim())
+  return request<OverviewDetailsData>(`/api/v1/overview/details?${params.toString()}`, role, instituteId)
+}

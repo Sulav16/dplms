@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
 from core.security import Context, get_current_context
@@ -43,3 +43,62 @@ def overview(ctx: Context = Depends(get_current_context)):
                              meta={"institute_id": ctx.institute_id}),
         )
     return envelope(data, meta={"institute_id": ctx.institute_id})
+
+
+@router.get("/overview/details")
+def overview_details(
+    metric: str = Query(..., description="students | instructors | courses"),
+    search: str = Query("", description="Optional name/title filter"),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    ctx: Context = Depends(get_current_context),
+):
+    meta = {"institute_id": ctx.institute_id, "metric": metric}
+    q = search.strip()
+
+    try:
+        if metric in ("students", "instructors"):
+            role = STUDENT_ROLE if metric == "students" else INSTRUCTOR_ROLE
+            query = (
+                supabase.table("profiles")
+                .select("id, full_name, role", count="exact")
+                .eq("institute_id", ctx.institute_id)
+                .eq("role", role)
+            )
+            if q:
+                query = query.ilike("full_name", f"%{q}%")
+            res = query.order("full_name").range(offset, offset + limit - 1).execute()
+            items = [
+                {"id": r.get("id"), "name": r.get("full_name") or "Unknown", "detail": role.title()}
+                for r in (res.data or [])
+            ]
+            total = res.count or len(items)
+        elif metric == "courses":
+            query = (
+                supabase.table("courses")
+                .select("id, title", count="exact")
+                .eq("institute_id", ctx.institute_id)
+            )
+            if q:
+                query = query.ilike("title", f"%{q}%")
+            res = query.order("title").range(offset, offset + limit - 1).execute()
+            items = [
+                {"id": r.get("id"), "name": r.get("title") or "Untitled", "detail": "Course"}
+                for r in (res.data or [])
+            ]
+            total = res.count or len(items)
+        else:
+            return JSONResponse(
+                status_code=400,
+                content=envelope(None, error="Invalid metric. Use students, instructors, or courses.", meta=meta),
+            )
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content=envelope(None, error=f"Could not load details: {e}", meta=meta),
+        )
+
+    return envelope(
+        {"metric": metric, "items": items, "total": total, "limit": limit, "offset": offset},
+        meta=meta,
+    )
