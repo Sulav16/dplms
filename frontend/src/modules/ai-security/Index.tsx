@@ -4,7 +4,7 @@ import {
   ArrowRight, BadgeCheck, Building2, CircleAlert, Download, FileScan,
   Fingerprint, KeyRound, LoaderCircle, LogOut, ShieldCheck, UserRound,
 } from 'lucide-react'
-import { client, local, message, signIn } from './api'
+import { client, message, signIn } from './api'
 import type { Api, Identity } from './api'
 import { DocumentPanel, FilePanel } from './Tools'
 import AuditLog from './AuditLog'
@@ -52,16 +52,14 @@ function Login({ start, notice }: { start: (email: string, password: string) => 
     </div>
     <form onSubmit={submit} className="flex flex-col justify-center gap-5 p-7 @3xl:p-10">
       <div>
-        <p className="sec-label mb-2 text-brand">Local workspace</p>
+        <p className="sec-label mb-2 text-brand">DPLMS security</p>
         <h2 className="text-2xl font-semibold tracking-tight">Sign in</h2>
-        <p className="mt-2 text-sm text-gray-600">Use a local Supabase test account.</p>
+        <p className="mt-2 text-sm text-gray-600">Use your institute account.</p>
       </div>
-      {local ? <>
-        <label>Email address<input name="email" type="email" autoComplete="username" required placeholder="Email address" /></label>
-        <label>Password<input name="password" type="password" autoComplete="current-password" required placeholder="Password" /></label>
-        {(error || notice) && <p role="alert">{error || notice}</p>}
-        <button className="sec-btn" disabled={busy}>{busy ? <><LoaderCircle size={17} className="animate-spin"/> Verifying identity…</> : <>Sign in securely <ArrowRight size={17}/></>}</button>
-      </> : <a className="sec-btn" href="http://127.0.0.1:8765/security">Open local dashboard <ArrowRight size={16}/></a>}
+      <label>Email address<input name="email" type="email" autoComplete="username" required placeholder="Email address" /></label>
+      <label>Password<input name="password" type="password" autoComplete="current-password" required placeholder="Password" /></label>
+      {(error || notice) && <p role="alert">{error || notice}</p>}
+      <button className="sec-btn" disabled={busy}>{busy ? <><LoaderCircle size={17} className="animate-spin"/> Verifying identity…</> : <>Sign in securely <ArrowRight size={17}/></>}</button>
       <p className="text-xs leading-5 text-gray-500">Your verified membership determines access. The workspace role selector has no effect here.</p>
     </form>
   </div>

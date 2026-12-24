@@ -23,7 +23,11 @@ from core.security import (
     get_verified_context,
     inspect_document,
     issue_file_access,
-    logout_local_session,
+    logout_session,
+    request_auth,
+    revoke_provider_session,
+    security_config,
+    verify_membership,
     require_same_institute,
     require_verified_identity,
     require_verified_role,
@@ -83,6 +87,10 @@ router = APIRouter(prefix="/api/v1/security", tags=["security"], route_class=_Au
 def _caller(request: Request, response: Response,
             ctx: VerifiedContext = Depends(get_verified_context)) -> VerifiedContext:
     response.headers["Cache-Control"] = "no-store"
+    return _audit_caller(request, ctx)
+
+
+def _audit_caller(request: Request, ctx: VerifiedContext) -> VerifiedContext:
     request.state.verified_caller = require_verified_identity(ctx)
     audit_security(request, AuditEvent.AUTH_OK)
     # Explicit targets can only narrow the verified scope, even on routes
@@ -92,9 +100,57 @@ def _caller(request: Request, response: Response,
     return ctx
 
 
+def _password_login(request: Request, email: str, password: str) -> dict:
+    import httpx
+    from supabase_auth.errors import AuthApiError
+
+    config = security_config(request)
+    unavailable = HTTPException(503, "Authentication unavailable")
+    try:
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=10) as client:
+            auth = request_auth(config, client)
+            result = auth.sign_in_with_password({"email": email, "password": password})
+            session = result.session
+    except AuthApiError as exc:
+        if exc.status in (400, 401, 403, 422):
+            raise HTTPException(401, "Invalid credentials") from None
+        if exc.status == 429:
+            raise HTTPException(429, "Too many requests") from None
+        raise unavailable from None
+    except Exception:
+        raise unavailable from None
+    if not session or not session.access_token:
+        raise unavailable
+
+    token = session.access_token
+    try:
+        ctx = verify_membership(config, token)
+        _audit_caller(request, ctx)
+    except HTTPException:
+        # Do not leave a newly created session active after a denied login.
+        try:
+            revoke_provider_session(config, token)
+        except HTTPException:
+            pass
+        raise
+    return {"access_token": token, "expires_in": session.expires_in}
+
+
+@router.post("/login")
+async def login(request: Request, response: Response):
+    """Sign in with email and password. Never return refresh tokens or user metadata."""
+    payload = await _read_json(request, 8192)
+    if (not isinstance(payload, dict) or payload.keys() != {"email", "password"}
+            or not all(isinstance(value, str) and value.strip() for value in payload.values())):
+        raise HTTPException(422, "Expected email and password")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return await run_in_threadpool(_password_login, request, payload["email"].strip(), payload["password"])
+
+
 @router.post("/logout", status_code=204)
 def logout(request: Request, ctx: VerifiedContext = Depends(_caller)):
-    logout_local_session(request, ctx)
+    logout_session(request, ctx)
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
@@ -147,20 +203,24 @@ def download(file_id: UUID, request: Request, ctx: VerifiedContext = Depends(_ca
 _MAX_DOCUMENT_BYTES = 256 * 1024
 
 
-async def _read_document(request: Request) -> UntrustedDocument:
-    # Parse after authentication. Default validation errors can echo rejected input.
+async def _read_json(request: Request, limit: int):
+    # Bound input and prevent validation errors from echoing passwords or document text.
     media_type = request.headers.get("content-type", "").partition(";")[0]
     if media_type.strip().lower() != "application/json":
         raise HTTPException(415, "Expected application/json")
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > _MAX_DOCUMENT_BYTES:
-            raise HTTPException(413, "Document request too large")
+        if len(body) + len(chunk) > limit:
+            raise HTTPException(413, "Request too large")
         body.extend(chunk)
     try:
-        payload = json.loads(body.decode("utf-8"))
+        return json.loads(body.decode("utf-8"))
     except (ValueError, RecursionError):
-        raise HTTPException(422, "Invalid document request") from None
+        raise HTTPException(422, "Invalid JSON request") from None
+
+
+async def _read_document(request: Request) -> UntrustedDocument:
+    payload = await _read_json(request, _MAX_DOCUMENT_BYTES)
     if not isinstance(payload, dict) or payload.keys() != {"text"}:
         raise HTTPException(422, "Expected only document text")
     text = payload["text"]

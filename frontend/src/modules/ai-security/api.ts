@@ -7,45 +7,54 @@ export type AuditRow = {
 }
 type Envelope<T> = { data: T; meta: { institute_id: string; next_cursor?: string | null } }
 
-export const local = location.origin === 'http://127.0.0.1:8765'
+const API_BASE = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
+const backend = URL.canParse(API_BASE) ? new URL(API_BASE) : null
+const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(backend?.hostname ?? '')
+const secureTransport = backend?.protocol === 'https:' || (loopback && backend?.protocol === 'http:')
+
 export const message = (error: unknown) =>
   error instanceof Error ? error.message : 'Could not complete the request. Please retry.'
 
 async function send(path: string, init: RequestInit, onExpired?: () => void) {
+  if ((import.meta.env.PROD && !import.meta.env.VITE_API_URL) ||
+      !backend || !secureTransport || backend.username || backend.password || backend.search || backend.hash) {
+    throw new Error('Check the security API URL. Remote connections require HTTPS.')
+  }
   let res: Response
   try {
-    res = await fetch(path, {
+    res = await fetch(API_BASE + path, {
       ...init, cache: 'no-store', redirect: 'error', credentials: 'omit',
       signal: AbortSignal.timeout(45000),
     })
   } catch {
-    throw new Error('Cannot reach the security service. Check the local launcher and retry.')
+    throw new Error('Cannot reach the security service. Check the backend connection and retry.')
   }
   if (res.ok) return res
   if (res.status === 401) {
     onExpired?.()
-    throw new Error(onExpired ? 'Session expired. Sign in again.' : 'Check your local email and password.')
+    throw new Error(onExpired ? 'Session expired. Sign in again.' : 'Check your email and password.')
   }
   const errors: Record<number, string> = {
     400: 'This page is no longer available. Refresh the audit log.',
     403: 'Access denied. Check your membership, file ownership or grant expiry.',
-    404: 'Security service unavailable. Open the local dashboard launcher.',
-    413: 'Document too large. Send a smaller excerpt.',
+    404: 'This endpoint is unavailable on the configured backend.',
+    405: 'This backend does not provide the requested operation.',
+    413: 'Request too large. Reduce the input size.',
     422: 'Check your input and try again.',
     429: 'Too many requests. Wait and retry.',
-    503: 'Security service unavailable. Check local Supabase and the audit setup.',
+    503: 'Security service unavailable. Check authentication and audit configuration.',
   }
   throw new Error(errors[res.status] ?? 'Security request failed. Please retry.')
 }
 
 export async function signIn(email: string, password: string) {
-  if (!local) throw new Error('Use the local launcher to sign in.')
-  const response = await send('/_local/login', {
+  const response = await send('/api/v1/security/login', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password }),
   })
   const { access_token, expires_in } = await response.json()
-  if (typeof access_token !== 'string' || !(expires_in > 0)) throw new Error('Invalid session.')
+  if (typeof access_token !== 'string' || !access_token.trim() ||
+      !Number.isFinite(expires_in) || expires_in <= 0) throw new Error('Invalid session.')
   return { token: access_token, expires: Date.now() + expires_in * 1000 }
 }
 
@@ -55,12 +64,13 @@ export function client(token: string, expire: () => void) {
   const root = '/api/v1/security'
   let institute: string | undefined
   function scoped(path: string) {
-    const url = new URL(root + path, location.origin)
-    if (institute) url.searchParams.set('institute_id', institute)
-    return url
+    const [endpoint, query] = path.split('?')
+    const params = new URLSearchParams(query)
+    if (institute) params.set('institute_id', institute)
+    return root + endpoint + (params.size ? '?' + params.toString() : '')
   }
   async function json<T>(path: string, body?: object) {
-    const res = await send(scoped(path).toString(), body ? {
+    const res = await send(scoped(path), body ? {
       method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     } : { headers }, expire)
@@ -81,22 +91,14 @@ export function client(token: string, expire: () => void) {
     inspect: (text: string) => json<Inspection>('/documents/inspect', { text }),
     access: (id: string) => json<Grant>('/files/' + encodeURIComponent(id) + '/access', {}),
     download: async (id: string, grant: string) => {
-      const response = await send(scoped('/files/' + encodeURIComponent(id) + '/download').toString(), {
+      const response = await send(scoped('/files/' + encodeURIComponent(id) + '/download'), {
         headers: { ...headers, 'X-File-Access': grant },
       }, expire)
       return response.blob()
     },
     events: (cursor: string) => json<AuditRow[]>('/events?limit=10' +
       (cursor ? '&cursor=' + encodeURIComponent(cursor) : '')),
-    logout: async () => {
-      try {
-        return await send(root + '/logout', { method: 'POST', headers })
-      } catch (error) {
-        // Revoke the provider session even if membership or auditing is unavailable.
-        if (local) await send('/_local/logout', { method: 'POST', headers })
-        throw error
-      }
-    },
+    logout: () => send(root + '/logout', { method: 'POST', headers }),
   }
 }
 export type Api = ReturnType<typeof client>
