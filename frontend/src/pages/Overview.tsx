@@ -82,6 +82,9 @@ export default function Overview({ role }: Props) {
   const [loading, setLoading] = useState(!isFresh)
   const [error, setError] = useState<string | null>(null)
 
+  const canDrillDown = role === 'admin'
+
+
   useEffect(() => {
     const hit = overviewCache[role]
     if (hit && Date.now() - hit.ts < OVERVIEW_CACHE_TTL_MS) {
@@ -130,6 +133,11 @@ export default function Overview({ role }: Props) {
       .catch((e: Error) => setDetailError(e.message))
       .finally(() => setDetailLoading(false))
   }
+
+  useEffect(() => {
+    if (!canDrillDown && activeMetric) setActiveMetric(null)
+  }, [canDrillDown, activeMetric])
+
 
   useEffect(() => {
     if (!activeMetric) return
@@ -224,7 +232,7 @@ export default function Overview({ role }: Props) {
             {/* Compact KPI strip */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {stats.map(({ label, metric, value, sub, live, icon: Icon }) => {
-          const clickable = Boolean(metric)
+          const clickable = canDrillDown && Boolean(metric)
           return (
             <button
               key={label}
