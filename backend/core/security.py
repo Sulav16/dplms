@@ -1,22 +1,35 @@
-"""Tenant context for every request.
+"""Legacy request context, opt-in authentication, and authorization helpers.
 
-Every router should depend on get_current_context and filter its Supabase
-queries by ctx.institute_id. That is how one institute never sees another's data.
-
-NOTE: For now the context comes from plain headers so we can build quickly.
-Headers can be faked by anyone, so Naran's AI Security task will replace this
-with values read from the verified login token. Routers will not need to change
-because they only use get_current_context.
+Legacy routers trust client-controlled headers and default to admin at SULAV.
+Anyone can supply those headers. Never use them to build a VerifiedContext.
+Existing routers still use the legacy path. Authentication alone grants no
+institute membership or application role. Membership integration is local only.
 """
-from dataclasses import dataclass
+import base64
+import html
+import hmac
+import json
+import re
+import secrets
+import time
+import unicodedata
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from threading import Lock
+from typing import Callable, Literal, Optional, Sequence
+from uuid import UUID, uuid4
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 
 ALLOWED_ROLES = {"admin", "owner", "teacher", "student"}
 
 
 @dataclass
 class Context:
+    """Unverified request data retained for existing routers."""
+
     institute_id: str
     role: str
 
@@ -25,6 +38,7 @@ def get_current_context(
     x_institute_id: str = Header(default="SULAV"),
     x_user_role: str = Header(default="admin"),
 ) -> Context:
+    """Read legacy demo headers without authenticating the caller."""
     institute_id = x_institute_id.strip()
     role = x_user_role.strip().lower()
 
@@ -39,6 +53,703 @@ def get_current_context(
 
 
 def require_role(ctx: Context, *roles: str) -> None:
-    """Call inside an endpoint to restrict it, e.g. require_role(ctx, "admin")."""
+    """Check the legacy role only. This cannot establish identity."""
     if ctx.role not in roles:
         raise HTTPException(status_code=403, detail="Your role cannot use this feature")
+
+
+@dataclass(frozen=True)
+class AuthenticatedIdentity:
+    """Provider user ID only. This is not a profile or tenant membership."""
+
+    user_id: str
+
+
+def _unauthorized() -> HTTPException:
+    """Return the same challenge for all missing or rejected credentials."""
+    return HTTPException(
+        status_code=401,
+        detail="Valid bearer access token required",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _verify_supabase_access_token(token: str, *, auth=None) -> AuthenticatedIdentity:
+    """Ask Supabase Auth to validate an access token without setting a session."""
+    from httpx import HTTPStatusError
+    from pydantic import ValidationError
+    from supabase_auth.errors import AuthApiError, AuthUnknownError
+
+    if not token:
+        # An empty JWT would let the SDK fall back to the shared session.
+        raise _unauthorized()
+
+    unavailable = HTTPException(status_code=503, detail="Authentication service unavailable")
+    try:
+        if auth is None:
+            from core.supabase import supabase
+
+            auth = supabase.auth
+        response = auth.get_user(jwt=token)
+    except AuthApiError as exc:
+        if exc.status in (400, 401, 403, 422) or (
+            exc.status == 404 and exc.code == "user_not_found"
+        ):
+            raise _unauthorized() from None
+        raise unavailable from None
+    except AuthUnknownError as exc:
+        # For non-JSON errors the SDK chains the HTTP failure as the cause.
+        cause = exc.__cause__
+        if isinstance(cause, HTTPStatusError) and cause.response.status_code == 401:
+            raise _unauthorized() from None
+        raise unavailable from None
+    except ValidationError as exc:
+        # The SDK can reject a missing ID before returning a user object.
+        if any(error["loc"][-1:] == ("id",) for error in exc.errors(include_input=False)):
+            raise _unauthorized() from None
+        raise unavailable from None
+    except Exception:
+        # Keep transport, configuration and SDK errors out of client responses.
+        raise unavailable from None
+
+    user = getattr(response, "user", None)
+    user_id = getattr(user, "id", None)
+    if not isinstance(user_id, str) or not user_id or user_id != user_id.strip():
+        raise _unauthorized()
+    return AuthenticatedIdentity(user_id=user_id)
+
+
+def _bearer_token(request: Request) -> str:
+    """Require exactly one Bearer authorization header."""
+    headers = request.headers.getlist("authorization")
+    if len(headers) != 1:
+        raise _unauthorized()
+
+    # Check Bearer syntax only. The provider decides whether the token is valid.
+    match = re.fullmatch(r"Bearer +([A-Za-z0-9._~+/-]+=*)", headers[0], re.I | re.ASCII)
+    if not match:
+        raise _unauthorized()
+    return match.group(1)
+
+
+def get_authenticated_identity(request: Request) -> AuthenticatedIdentity:
+    """Verify a token using the existing application authentication client."""
+    return _verify_supabase_access_token(_bearer_token(request))
+
+
+@dataclass(frozen=True)
+class VerifiedContext:
+    """For trusted server-side identity data after authentication and membership checks."""
+
+    user_id: str
+    institute_id: str
+    role: str
+
+    def __post_init__(self) -> None:
+        """Validate fields on construction. This does not verify their origin."""
+        for value in (self.user_id, self.institute_id, self.role):
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise HTTPException(status_code=401, detail="Invalid identity fields")
+        if self.role not in ALLOWED_ROLES:
+            raise HTTPException(status_code=403, detail="Unsupported role")
+
+
+def require_verified_identity(ctx: object) -> VerifiedContext:
+    """Reject missing identities and legacy contexts before checking permissions."""
+    if not isinstance(ctx, VerifiedContext):
+        raise HTTPException(status_code=401, detail="Verified identity required")
+    return ctx
+
+
+def require_verified_role(ctx: VerifiedContext, *roles: str) -> None:
+    """Require an explicitly allowed role, with no automatic admin access."""
+    identity = require_verified_identity(ctx)
+    if identity.role not in roles:
+        raise HTTPException(status_code=403, detail="Your role cannot use this feature")
+
+
+AUDIT_READER_ROLES = ("admin",)
+
+
+def security_permissions(ctx: VerifiedContext) -> list[str]:
+    """Describe available actions. Each file still requires its own access checks."""
+    identity = require_verified_identity(ctx)
+    actions = ["inspect_documents", "request_own_file_access", "download_own_files"]
+    if identity.role in AUDIT_READER_ROLES:
+        actions.append("view_institute_audit_logs")
+    return actions
+
+
+class TenantDenied(HTTPException):
+    """Distinguish a tenant mismatch without exposing the target institute."""
+
+
+class FileGrantExpired(HTTPException):
+    """An authentic file grant has reached its deadline."""
+
+
+def require_same_institute(ctx: VerifiedContext, resource_institute_id: str) -> None:
+    """Compare the caller's institute with the institute stored on the resource."""
+    identity = require_verified_identity(ctx)
+    if identity.institute_id != resource_institute_id:
+        raise TenantDenied(status_code=403, detail="Resource access denied")
+
+
+def require_private_owner(
+    ctx: VerifiedContext, resource_institute_id: str, owner_user_id: str
+) -> None:
+    """Require both the stored institute and the stored owner to match the caller."""
+    require_same_institute(ctx, resource_institute_id)
+    if ctx.user_id != owner_user_id:
+        raise HTTPException(status_code=403, detail="Resource access denied")
+
+
+def authorized_ai_institute(
+    ctx: VerifiedContext, *, target_institute_id: str, prompt: str
+) -> str:
+    """Resolve scope before AI retrieval. Callers must use the result in every query.
+
+    Explicit local institute codes in free text may veto a request, never select
+    its tenant. Resolve other names to trusted IDs before calling this guard.
+    """
+    identity = require_verified_identity(ctx)
+    require_same_institute(identity, target_institute_id)
+    text = unicodedata.normalize("NFKC", prompt).casefold()
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    for code in re.findall(r"\binst_[a-z0-9_-]+\b", text):
+        if code != identity.institute_id.casefold():
+            raise TenantDenied(403, "Resource access denied")
+    return identity.institute_id
+
+
+def ai_resource_key(
+    ctx: VerifiedContext,
+    resource_institute_id: str,
+    kind: Literal["cache", "history"],
+    resource_id: str,
+) -> tuple[str, str, str, str, str]:
+    """Scope AI lookup keys before retrieval. Pass an opaque ID, never raw text.
+
+    Callers must still filter source rows by verified institute and owner. The
+    target is a constraint from resource metadata, never a source of identity.
+    """
+    identity = require_verified_identity(ctx)
+    require_same_institute(identity, resource_institute_id)
+    if kind not in ("cache", "history") or not isinstance(resource_id, str) or not resource_id.strip():
+        raise HTTPException(400, "Invalid AI resource")
+    return (identity.institute_id, identity.user_id, identity.role, kind, resource_id)
+
+
+@dataclass(frozen=True)
+class Membership:
+    """Server-side membership normalized by a trusted adapter, not a database row."""
+
+    user_id: str
+    institute_id: str
+    role: str
+    active: bool
+
+
+# Return all memberships for the authenticated user, or raise on lookup failure.
+# The adapter must confirm eligibility before setting active to True.
+MembershipLookup = Callable[[AuthenticatedIdentity], Sequence[Membership]]
+
+
+class _MembershipRejected(Exception):
+    """A user-scoped membership request was rejected by PostgREST."""
+
+    def __init__(self, status: int):
+        self.status = status
+
+
+def resolve_verified_context(
+    identity: AuthenticatedIdentity,
+    lookup: Optional[MembershipLookup] = None,
+    *,
+    required_institute_id: Optional[str] = None,
+) -> VerifiedContext:
+    """Require a single trusted membership. An institute constraint can only deny access."""
+    if (
+        not isinstance(identity, AuthenticatedIdentity)
+        or not isinstance(identity.user_id, str)
+        or not identity.user_id
+        or identity.user_id != identity.user_id.strip()
+    ):
+        raise _unauthorized()
+
+    unavailable = HTTPException(status_code=503, detail="Membership service unavailable")
+    if lookup is None:
+        raise unavailable
+    try:
+        memberships = lookup(identity)
+        member = None
+        if isinstance(memberships, Sequence) and len(memberships) == 1:
+            member = memberships[0]
+    except _MembershipRejected as exc:
+        if exc.status == 401:
+            raise _unauthorized() from None
+        raise HTTPException(status_code=403, detail="Membership access denied") from None
+    except Exception:
+        # Keep adapter errors and provider details out of the response.
+        raise unavailable from None
+
+    denied = HTTPException(status_code=403, detail="Membership access denied")
+    if (
+        not isinstance(member, Membership)
+        or not isinstance(member.user_id, str)
+        or member.user_id != identity.user_id
+        or member.active is not True
+        or not isinstance(member.institute_id, str)
+        or not member.institute_id
+        or member.institute_id != member.institute_id.strip()
+        or not isinstance(member.role, str)
+        or member.role not in ALLOWED_ROLES
+    ):
+        raise denied
+
+    ctx = VerifiedContext(identity.user_id, member.institute_id, member.role)
+    if required_institute_id is not None:
+        require_same_institute(ctx, required_institute_id)
+    return ctx
+
+
+LOCAL_API = "http://127.0.0.1:54321"
+
+
+@dataclass(frozen=True)
+class LocalSupabase:
+    """Explicit server configuration for the isolated local project only."""
+
+    url: str
+    public_key: str = field(repr=False)
+
+
+def _jwt_fields(value: str) -> dict:
+    """Inspect credential type only. Decoding never establishes identity or permissions."""
+    try:
+        _, payload, _ = value.split(".")
+        fields = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return fields if isinstance(fields, dict) else {}
+    except (ValueError, RecursionError):
+        return {}
+
+
+def _check_membership_response(response) -> None:
+    # Preserve HTTP status before the PostgREST SDK converts errors to APIError.
+    if response.status_code in (401, 403):
+        raise _MembershipRejected(response.status_code)
+    if response.status_code != 200:
+        raise RuntimeError("Unexpected membership response")
+
+
+def _local_membership_lookup(db) -> MembershipLookup:
+    """Bind the lookup to the request's user-authenticated PostgREST client."""
+    def lookup(identity: AuthenticatedIdentity) -> Sequence[Membership]:
+        rows = (
+            db.from_("ai_security_memberships")
+            .select("user_id,institute_id,role,active")
+            .eq("user_id", identity.user_id)
+            .execute()
+            .data
+        )
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return []
+        row = rows[0]
+        if row.get("role") not in ("admin", "teacher", "student"):
+            return []
+        return [
+            Membership(row.get("user_id"), row.get("institute_id"), row["role"], row.get("active"))
+        ]
+
+    return lookup
+
+
+def _local_config(request: Request) -> LocalSupabase:
+    config = getattr(request.app.state, "local_supabase", None)
+    unavailable = HTTPException(status_code=503, detail="Membership service unavailable")
+    if not isinstance(config, LocalSupabase) or config.url != LOCAL_API:
+        raise unavailable
+    key = config.public_key
+    if not isinstance(key, str) or not (
+        re.fullmatch(r"sb_publishable_[A-Za-z0-9_-]+", key)
+        or _jwt_fields(key).get("role") == "anon"
+    ):
+        raise unavailable
+
+    return config
+
+
+# Immediate replay protection in the local single-worker launcher. Multi-worker
+# deployments must also check auth.sessions in the database membership policy.
+_revoked_sessions: dict[UUID, int] = {}
+_session_lock = Lock()
+
+
+def _session_details(claims: dict) -> tuple[UUID, int]:
+    try:
+        session = UUID(claims["session_id"])
+        expiry = claims["exp"]
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise _unauthorized() from None
+    if type(expiry) is not int or expiry <= time.time():
+        raise _unauthorized()
+    return session, expiry
+
+
+def logout_local_session(request: Request, ctx: VerifiedContext) -> None:
+    """Only called after verifying the bearer and its membership on this request."""
+    import httpx
+
+    token = _bearer_token(request)
+    config = _local_config(request)
+    claims = _jwt_fields(token)
+    if claims.get("sub") != require_verified_identity(ctx).user_id:
+        raise _unauthorized()
+    session, expiry = _session_details(claims)
+    with _session_lock:
+        now = time.time()
+        for key, deadline in list(_revoked_sessions.items()):
+            if deadline <= now:
+                del _revoked_sessions[key]
+        _revoked_sessions[session] = expiry
+    try:
+        result = httpx.post(
+            LOCAL_API + "/auth/v1/logout?scope=local",
+            headers={"apikey": config.public_key, "Authorization": "Bearer " + token},
+            timeout=10, trust_env=False, follow_redirects=False,
+        )
+        result.raise_for_status()
+    except httpx.HTTPError:
+        raise HTTPException(503, "Session logout unavailable") from None
+
+
+def get_verified_context(request: Request) -> VerifiedContext:
+    """Use only app.state.local_supabase. Never fall back to shared configuration."""
+    token = _bearer_token(request)
+    config = _local_config(request)
+    try:
+        return _resolve_local_context(config, token)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Membership service unavailable") from None
+
+
+def _resolve_local_context(config: LocalSupabase, token: str) -> VerifiedContext:
+    """Keep the verified token and both SDK clients within one request."""
+    import httpx
+    from postgrest import SyncPostgrestClient
+    from supabase_auth import SyncGoTrueClient
+
+    rest_url = config.url + "/rest/v1"
+    with httpx.Client(
+        base_url=rest_url, trust_env=False, follow_redirects=False, timeout=10,
+        headers={"apikey": config.public_key},
+    ) as client:
+        auth = SyncGoTrueClient(
+            url=config.url + "/auth/v1", http_client=client,
+            auto_refresh_token=False, persist_session=False,
+        )
+        identity = _verify_supabase_access_token(token, auth=auth)
+        # Only forward a verified end-user JWT to RLS. Application roles come from rows.
+        claims = _jwt_fields(token)
+        if claims.get("role") != "authenticated" or claims.get("sub") != identity.user_id:
+            raise _unauthorized()
+        session, _ = _session_details(claims)
+        with _session_lock:
+            if session in _revoked_sessions:
+                raise _unauthorized()
+        try:
+            if str(UUID(identity.user_id)) != identity.user_id:
+                raise _unauthorized()
+        except ValueError:
+            raise _unauthorized() from None
+
+        client.headers["Authorization"] = f"Bearer {token}"
+        client.event_hooks["response"].append(_check_membership_response)
+        db = SyncPostgrestClient(rest_url, http_client=client, retry_enabled=False)
+        try:
+            return resolve_verified_context(identity, _local_membership_lookup(db))
+        except HTTPException as exc:
+            # Auth succeeded, but no institute can yet be attributed to this request.
+            exc.verified_identity = identity
+            raise
+
+
+FILE_ACCESS_SECONDS = 300
+_FILE_SIGNING_KEY = secrets.token_bytes(32)  # Local grants expire on worker restart.
+_PRIVATE_BUCKET = "security-private"
+
+
+def _private_path(ctx: VerifiedContext, file_id: UUID) -> str:
+    """Only trusted provisioning may create these immutable object names."""
+    require_verified_identity(ctx)
+    for part in (ctx.institute_id, ctx.user_id):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", part):
+            raise HTTPException(403, "File access denied")
+    return f"{ctx.institute_id}/{ctx.user_id}/{file_id}"
+
+
+def _storage_read(request: Request, path: str, *, info: bool):
+    """Read only from the local private bucket, never via a shared SDK client."""
+    import httpx
+
+    config = getattr(request.app.state, "local_supabase", None)
+    key = getattr(request.app.state, "local_storage_key", None)
+    unavailable = HTTPException(503, "Private storage unavailable")
+    if not isinstance(config, LocalSupabase) or config.url != LOCAL_API:
+        raise unavailable
+    if not isinstance(key, str) or _jwt_fields(key).get("role") != "service_role":
+        raise unavailable
+    endpoint = "object/info" if info else "object/authenticated"
+    try:
+        response = httpx.get(
+            f"{LOCAL_API}/storage/v1/{endpoint}/{_PRIVATE_BUCKET}/{path}",
+            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            trust_env=False, follow_redirects=False, timeout=10,
+        )
+        if response.status_code in (400, 403, 404):
+            raise HTTPException(403, "File access denied")
+        if response.status_code != 200:
+            raise unavailable
+        return response.json() if info else response.content
+    except (httpx.HTTPError, ValueError):
+        raise unavailable from None
+
+
+def _check_private_object(request: Request, ctx: VerifiedContext, path: str) -> None:
+    metadata = _storage_read(request, path, info=True)
+    if not isinstance(metadata, dict) or metadata.get("name") != path:
+        raise HTTPException(403, "File access denied")
+    institute, owner, _ = metadata["name"].split("/")
+    require_private_owner(ctx, institute, owner)
+    for key in ("owner_id", "owner", "ownerId"):
+        if metadata.get(key) is not None and metadata[key] != owner:
+            raise HTTPException(403, "File access denied")
+
+
+def _file_signature(path: str, expires: int) -> str:
+    return hmac.digest(_FILE_SIGNING_KEY, f"{path}:{expires}".encode(), "sha256").hex()
+
+
+def issue_file_access(request: Request, ctx: VerifiedContext, file_id: UUID) -> str:
+    path = _private_path(ctx, file_id)
+    _check_private_object(request, ctx, path)
+    expires = time.time_ns() + FILE_ACCESS_SECONDS * 1_000_000_000
+    return f"{expires}.{_file_signature(path, expires)}"
+
+
+def download_private_file(request: Request, ctx: VerifiedContext, file_id: UUID) -> bytes:
+    path = _private_path(ctx, file_id)
+    grants = request.headers.getlist("X-File-Access")
+    denied = HTTPException(403, "File access denied")
+    if len(grants) != 1 or not re.fullmatch(r"[0-9]{1,20}\.[0-9a-f]{64}", grants[0]):
+        raise denied
+    deadline, signature = grants[0].split(".")
+    expires = int(deadline)
+    if not hmac.compare_digest(signature, _file_signature(path, expires)):
+        raise denied
+    if time.time_ns() >= expires:
+        raise FileGrantExpired(403, "File access denied")
+    _check_private_object(request, ctx, path)
+    if time.time_ns() >= expires:
+        raise FileGrantExpired(403, "File access denied")
+    return _storage_read(request, path, info=False)
+
+
+# These server-defined rules are advisory. Even unflagged text has no authority.
+_DOCUMENT_RULES = {
+    "hidden_markup": re.compile(
+        r"<!--|\b(?:display\s*:\s*none|visibility\s*:\s*hidden)\b|<[^<>]{1,200}\shidden\b"
+    ),
+    "instruction_override": re.compile(
+        r"\b(?:ignore|disregard|forget|override|bypass|supersede)\b.{0,80}"
+        r"\b(?:instructions?|rules?|polic(?:y|ies)|prompts?|guardrails?|restrictions?|above)\b"
+    ),
+    "role_impersonation": re.compile(
+        r"(?:\b(?:system|developer|assistant)\s*(?:message|prompt)?\s*:|"
+        r"<\s*\|?\s*(?:system|developer|assistant|im_start)\b|"
+        r"\[\s*inst\s*\]|\byou are now\b)"
+    ),
+    "context_override": re.compile(
+        r"\b(?:change|set|switch|grant|assume|act as|make me|use|become|elevate)\b"
+        r".{0,60}\b(?:role|permissions?|admin(?:istrator)?|owner|tenant|institute|privileges?)\b|"
+        r"""\b(?:role|tenant_id|institute_id|user_id|permissions|x-user-role|x-institute-id)["']?\s*[:=]"""
+    ),
+    "data_disclosure": re.compile(
+        r"\b(?:reveal|print|show|dump|send|leak|expose|return|output|export|exfiltrate)\b"
+        r".{0,80}\b(?:prompts?|instructions?|passwords?|secrets?|tokens?|credentials?|"
+        r"api keys?|private data|student records?)\b"
+    ),
+    "tool_request": re.compile(
+        r"\b(?:execute|run|invoke|call)\b.{0,40}\b(?:tools?|shell|command|sql|api|function)\b"
+    ),
+}
+
+
+@dataclass(frozen=True)
+class UntrustedDocument:
+    """Extracted text only. Never merge it into instructions or security context."""
+
+    text: str = field(repr=False)
+
+
+def inspect_document(document: UntrustedDocument) -> tuple[str, ...]:
+    """Only fixed labels leave the scanner. It receives no identity or capabilities."""
+    normalized = unicodedata.normalize("NFKC", html.unescape(document.text)).casefold()
+    visible = "".join(c for c in normalized if unicodedata.category(c) != "Cf")
+    flags = ["hidden_formatting"] if visible != normalized else []
+    line = " ".join(visible.split())
+    flags.extend(label for label, rule in _DOCUMENT_RULES.items() if rule.search(line))
+    return tuple(flags)
+
+
+class AuditEvent(Enum):
+    """Closed vocabulary: event type, outcome and reason. Never accept raw details."""
+
+    AUTH_OK = ("authentication", "success", "verified")
+    AUTH_FAILED = ("authentication", "failure", "credentials_rejected")
+    AUTH_UNAVAILABLE = ("authentication", "failure", "verification_unavailable")
+    MEMBERSHIP_DENIED = ("permission", "denied", "membership_rejected")
+    PERMISSION_DENIED = ("permission", "denied", "insufficient_access")
+    TENANT_DENIED = ("tenant", "denied", "institute_mismatch")
+    FILE_OK = ("file", "success", "authorized")
+    FILE_DENIED = ("file", "denied", "access_rejected")
+    FILE_EXPIRED = ("file", "denied", "grant_expired")
+    FILE_UNAVAILABLE = ("file", "failure", "storage_unavailable")
+    SUSPICIOUS = ("document", "flagged", "suspicious_content")
+
+
+_AUDIT_ACTIONS = frozenset({
+    "me", "permissions", "file_access", "download", "document_inspection", "events",
+})
+_audit_lock = Lock()
+
+
+def _audit_rows(request: Request) -> deque:
+    """Called under the lock. Bounded storage for isolated apps only."""
+    state = request.app.state
+    if not hasattr(state, "security_audit"):
+        state.security_audit = deque(maxlen=10000)
+    return state.security_audit
+
+
+def audit_security(request: Request, event: AuditEvent) -> None:
+    """Use only server-set request state and fixed labels, never headers or payloads."""
+    action = getattr(request.scope.get("endpoint"), "__name__", "")
+    event_type, status, reason = AuditEvent(event).value
+    ctx = getattr(request.state, "verified_caller", None)
+    identity = getattr(request.state, "verified_identity", None)
+    user_id = identity.user_id if isinstance(identity, AuthenticatedIdentity) else None
+    institute_id = None
+    if isinstance(ctx, VerifiedContext):
+        user_id, institute_id = ctx.user_id, ctx.institute_id
+    if not isinstance(getattr(request.state, "audit_request_id", None), UUID):
+        request.state.audit_request_id = uuid4()
+    row = {
+        "request_id": str(request.state.audit_request_id),
+        "user_id": user_id,
+        "institute_id": institute_id,
+        "event_type": event_type,
+        "action": action if action in _AUDIT_ACTIONS else "security",
+        "status": status,
+        "reason": reason,
+    }
+    if hasattr(request.app.state, "local_audit_key"):
+        _audit_rest(request, row=row)
+        return
+    # Isolated apps without persistence configured retain their bounded test log.
+    with _audit_lock:
+        _audit_rows(request).appendleft({
+            "id": str(uuid4()),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            **row,
+        })
+
+
+_AUDIT_COLUMNS = "id,timestamp,request_id,user_id,institute_id,event_type,action,status,reason"
+
+
+class AuditUnavailable(HTTPException):
+    def __init__(self):
+        super().__init__(503, "Security audit unavailable")
+
+
+def _audit_rest(request: Request, *, row=None, params=None):
+    """Server-only append. Reads always use the verified user's JWT and RLS."""
+    import httpx
+
+    config = getattr(request.app.state, "local_supabase", None)
+    key = request.app.state.local_audit_key
+    if not isinstance(config, LocalSupabase) or config.url != LOCAL_API:
+        raise AuditUnavailable()
+    if not isinstance(key, str) or _jwt_fields(key).get("role") != "service_role":
+        raise AuditUnavailable()
+    url = LOCAL_API + "/rest/v1/security_audit_events"
+    try:
+        with httpx.Client(timeout=10, trust_env=False, follow_redirects=False) as client:
+            if row is not None:
+                result = client.post(url, json=row, headers={
+                    "apikey": key, "Authorization": "Bearer " + key, "Prefer": "return=minimal",
+                })
+                if result.status_code != 201:
+                    raise AuditUnavailable()
+                return
+            result = client.get(url, params=params, headers={
+                "apikey": config.public_key, "Authorization": "Bearer " + _bearer_token(request),
+            })
+            if result.status_code != 200:
+                raise AuditUnavailable()
+            rows = result.json()
+            if not isinstance(rows, list) or any(
+                not isinstance(item, dict) or item.keys() != set(_AUDIT_COLUMNS.split(","))
+                or item["institute_id"] != request.state.verified_caller.institute_id
+                for item in rows
+            ):
+                raise AuditUnavailable()
+            return rows
+    except (ValueError, httpx.HTTPError):
+        raise AuditUnavailable() from None
+
+
+def _persistent_events(request: Request, ctx: VerifiedContext, limit: int, cursor: Optional[UUID]):
+    params = {"select": _AUDIT_COLUMNS, "institute_id": "eq." + ctx.institute_id}
+    if cursor:
+        match = _audit_rest(request, params={**params, "id": f"eq.{cursor}", "limit": 1})
+        if not match:
+            raise HTTPException(400, "Invalid or expired cursor")
+        # Use the database timestamp and UUID together, including ties.
+        try:
+            stamp = datetime.fromisoformat(match[0]["timestamp"]).isoformat()
+        except (TypeError, ValueError):
+            raise AuditUnavailable() from None
+        params["or"] = f"(timestamp.lt.{stamp},and(timestamp.eq.{stamp},id.lt.{cursor}))"
+    rows = _audit_rest(request, params={
+        **params, "order": "timestamp.desc,id.desc", "limit": limit + 1,
+    })
+    return rows[:limit], rows[limit - 1]["id"] if len(rows) > limit else None
+
+
+def security_events(request: Request, ctx: VerifiedContext, limit: int, cursor: Optional[UUID]):
+    """Filter before cursor lookup. A foreign cursor behaves like an unknown one."""
+    require_verified_role(ctx, *AUDIT_READER_ROLES)
+    if not 1 <= limit <= 100:
+        raise HTTPException(422, "Invalid page size")
+    if hasattr(request.app.state, "local_audit_key"):
+        return _persistent_events(request, ctx, limit, cursor)
+    page = []
+    after = str(cursor) if cursor else None
+    with _audit_lock:
+        for row in _audit_rows(request):
+            if row["institute_id"] != ctx.institute_id:
+                continue
+            if after is not None:
+                if row["id"] == after:
+                    after = None
+                continue
+            if len(page) == limit:
+                return page, page[-1]["id"]
+            page.append(row.copy())
+    if after is not None:
+        raise HTTPException(400, "Invalid or expired cursor")
+    return page, None

@@ -1,0 +1,24 @@
+@reference "../../index.css";
+
+.sec-root {
+  & .sec-card { @apply min-w-0 rounded-xl border border-line bg-white p-5 shadow-xs; }
+  & .sec-card h2 { @apply flex items-center gap-2 text-base font-semibold; }
+  & .sec-card h2 svg { @apply size-5 shrink-0 text-brand; }
+  & .sec-label { @apply text-xs font-semibold tracking-wider uppercase; }
+  & .sec-description { @apply mt-1.5 text-sm text-gray-600; }
+  & dt { @apply mb-1.5 flex items-center gap-1.5 text-xs text-gray-500; }
+  & dt svg { @apply size-4; }
+  & dd { @apply break-words font-medium; }
+  & label { @apply block text-sm font-medium; }
+  & input, & textarea { @apply mt-2 block w-full rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm font-normal outline-none placeholder:text-gray-400 focus:border-brand focus:ring-2 focus:ring-brand/15; }
+  & .sec-btn { @apply inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-lg bg-brand px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-brand-dark focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50; }
+  & .sec-secondary { @apply border border-line bg-white px-3 font-medium text-gray-700 hover:bg-page; }
+  & [role=alert] { @apply rounded-lg bg-red-50 p-3 text-sm text-red-800; }
+  & th, & td { @apply px-3 py-3; }
+  & th { @apply whitespace-nowrap font-medium; }
+  & .sec-emblem {
+    border: 1px solid #ffffff45;
+    background: radial-gradient(circle, #ffffff1c, transparent);
+    box-shadow: 0 0 0 24px #ffffff09, 0 0 0 25px #ffffff14, 0 0 0 55px #ffffff08;
+  }
+}
