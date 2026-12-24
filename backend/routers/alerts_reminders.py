@@ -1,10 +1,11 @@
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
+import uuid
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from core.supabase import supabase
-from core.security import get_current_context  # Check overview.py if path differs
+from core.security import get_current_context
 
 router = APIRouter(prefix="/api/v1/alerts-reminders", tags=["alerts-reminders"])
 
@@ -16,6 +17,15 @@ router = APIRouter(prefix="/api/v1/alerts-reminders", tags=["alerts-reminders"])
 class RuleUpdateRequest(BaseModel):
     threshold_value: float
     is_active: bool
+
+
+class RuleCreateRequest(BaseModel):
+    rule_type: str
+    label: str
+    threshold_value: float
+    unit: str = "%"
+    description: Optional[str] = None
+    is_active: bool = True
 
 
 class DraftContentUpdateRequest(BaseModel):
@@ -38,6 +48,23 @@ class NewDraftItem(BaseModel):
 
 class BulkDraftRequest(BaseModel):
     drafts: list[NewDraftItem]
+
+
+class ConsolidatedAlertItem(BaseModel):
+    id: Optional[str] = None
+    rule_type: str = "low_attendance"
+    subject: str
+    draft_body: str
+    trigger_context: dict[str, Any] = {}
+
+
+class BulkEmailRequest(BaseModel):
+    recipient_email: Optional[str] = None
+    recipient_phone: Optional[str] = None
+    student_id: Optional[str] = None
+    student_name: str
+    alerts: list[ConsolidatedAlertItem]
+    institute_id: Optional[str] = None
 
 
 class AiRefineRequest(BaseModel):
@@ -65,6 +92,26 @@ def get_alert_rules(ctx=Depends(get_current_context)):
         .execute()
     )
     return res.data or []
+
+
+@router.post("/rules")
+def create_alert_rule(
+    payload: RuleCreateRequest,
+    ctx=Depends(get_current_context),
+):
+    now = datetime.now(timezone.utc).isoformat()
+    insert_data: dict[str, Any] = {
+        **payload.model_dump(),
+        "institute_id": ctx.institute_id,
+        "updated_at": now,
+    }
+    if getattr(ctx, "user_id", None):
+        insert_data["updated_by"] = ctx.user_id
+
+    res = supabase.table("alert_rules").insert(insert_data).execute()
+    if not res.data:
+        raise HTTPException(status_code=400, detail="Failed to create alert rule")
+    return res.data[0]
 
 
 @router.patch("/rules/{rule_id}")
@@ -117,10 +164,16 @@ def generate_deduplicated_drafts(
     if not payload.drafts:
         return {"inserted": 0}
 
-    rows = [
-        {**d.model_dump(), "institute_id": ctx.institute_id}
-        for d in payload.drafts
-    ]
+    rows = []
+    for d in payload.drafts:
+        row = d.model_dump()
+        row["institute_id"] = ctx.institute_id
+        try:
+            row["student_id"] = str(uuid.UUID(row["student_id"]))
+        except ValueError:
+            row["student_id"] = str(uuid.uuid4())
+        rows.append(row)
+
     res = (
         supabase.table("alerts_reminders")
         .upsert(
@@ -203,7 +256,90 @@ def reject_draft(alert_id: str, ctx=Depends(get_current_context)):
 
 
 # ============================================================================
-# 3. AI Draft Refinement (Logs to `ai_logs`)
+# 3. Consolidated Bulk Email Sending (matches alertsService.ts)
+# ============================================================================
+
+@router.post("/emails/bulk")
+def send_bulk_emails(
+    payload: BulkEmailRequest,
+    ctx=Depends(get_current_context),
+):
+    if not payload.alerts:
+        raise HTTPException(status_code=400, detail="No alerts provided.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    user_id = getattr(ctx, "user_id", None)
+    institute_id = ctx.institute_id
+
+    try:
+        student_uuid = (
+            str(uuid.UUID(payload.student_id))
+            if payload.student_id
+            else str(uuid.uuid4())
+        )
+    except ValueError:
+        student_uuid = str(uuid.uuid4())
+
+    sent_count = 0
+
+    for alert in payload.alerts:
+        if alert.id and not alert.id.startswith("local-"):
+            update_data: dict[str, Any] = {
+                "status": "sent",
+                "approved_at": now,
+                "sent_at": now,
+                "updated_at": now,
+            }
+            if user_id:
+                update_data["approved_by"] = user_id
+
+            (
+                supabase.table("alerts_reminders")
+                .update(update_data)
+                .eq("id", alert.id)
+                .eq("institute_id", institute_id)
+                .execute()
+            )
+        else:
+            category = (
+                "fee_reminder"
+                if alert.rule_type == "fee_reminder"
+                else "academic_warning"
+            )
+            insert_data: dict[str, Any] = {
+                "institute_id": institute_id,
+                "student_id": student_uuid,
+                "student_name": payload.student_name,
+                "category": category,
+                "rule_type": alert.rule_type or "low_attendance",
+                "dedup_key": f"{institute_id}-manual-{uuid.uuid4()}",
+                "trigger_context": alert.trigger_context or {"source": "manual_alert"},
+                "recipient_email": payload.recipient_email,
+                "recipient_phone": payload.recipient_phone,
+                "subject": alert.subject,
+                "draft_body": alert.draft_body,
+                "status": "sent",
+                "approved_at": now,
+                "sent_at": now,
+                "created_at": now,
+                "updated_at": now,
+            }
+            if user_id:
+                insert_data["approved_by"] = user_id
+
+            supabase.table("alerts_reminders").insert(insert_data).execute()
+
+        sent_count += 1
+
+    return {
+        "status": "ok",
+        "sent_count": sent_count,
+        "sent_at": now,
+    }
+
+
+# ============================================================================
+# 4. AI Draft Refinement (Logs to `ai_logs`)
 # ============================================================================
 
 @router.post("/ai/refine")

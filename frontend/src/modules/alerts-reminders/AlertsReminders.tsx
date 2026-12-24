@@ -2,7 +2,11 @@ import { useState, useEffect, useCallback } from 'react';
 import DraftApprovalQueue from './components/DraftApprovalQueue';
 import RulesConfigPanel from './components/RulesConfigPanel';
 import AlertHistoryTable from './components/AlertHistoryTable';
-import { fetchAlertRules, fetchAlerts } from './services/alertsService';
+import {
+  fetchAlertRules,
+  fetchAlerts,
+  sendBulkEmails,
+} from './services/alertsService';
 import type { AlertReminderDraft, AlertRule } from './types';
 
 type TabKey = 'queue' | 'rules' | 'history';
@@ -13,6 +17,7 @@ export default function AlertsReminders() {
   const [alerts, setAlerts] = useState<AlertReminderDraft[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [isSendingBulk, setIsSendingBulk] = useState<boolean>(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -40,19 +45,49 @@ export default function AlertsReminders() {
     void loadData();
   }, [loadData]);
 
+  const handleCreateRule = async (ruleInput: Partial<AlertRule>) => {
+    const now = new Date().toISOString();
+    const newRule = {
+      id: `local-rule-${Date.now()}`,
+      institute_id: 'SULAV',
+      rule_type: ruleInput.rule_type ?? 'low_attendance',
+      label: ruleInput.label ?? 'New Rule',
+      threshold_value: ruleInput.threshold_value ?? 75,
+      unit: ruleInput.unit ?? '%',
+      description: ruleInput.description ?? null,
+      is_active: ruleInput.is_active ?? true,
+      updated_by: null,
+      updated_at: now,
+    } as AlertRule;
+
+    setRules((prev) => [newRule, ...prev]);
+  };
+
+  const handleSendBulkFromHistory = async (items: AlertReminderDraft[]) => {
+    if (items.length === 0) return;
+    setIsSendingBulk(true);
+    try {
+      await sendBulkEmails(items);
+      await loadData();
+    } catch (err) {
+      console.error('Bulk email failed:', err);
+      alert('Failed to send bulk emails. Please try again.');
+    } finally {
+      setIsSendingBulk(false);
+    }
+  };
+
   const pendingDrafts = alerts.filter((a) => a.status === 'pending');
   const historyAlerts = alerts.filter((a) => a.status !== 'pending');
 
   return (
     <div className="rounded-xl border border-line bg-white p-6">
-      {/* Header matching Team Lead's scaffold */}
       <div className="flex flex-col justify-between gap-4 border-b border-line pb-4 sm:flex-row sm:items-center">
         <div>
           <h1 className="text-xl font-semibold">Alerts & Reminders</h1>
           <p className="mt-1 text-sm text-gray-500">Owner: Karuna</p>
         </div>
 
-        {/* Navigation Tabs */}
         <div className="flex gap-2 rounded-lg border border-line bg-page p-1">
           <button
             type="button"
@@ -97,7 +132,6 @@ export default function AlertsReminders() {
         </div>
       </div>
 
-      {/* Content Area */}
       <div className="mt-6">
         {error && (
           <div className="mb-4 flex items-center justify-between rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
@@ -121,14 +155,24 @@ export default function AlertsReminders() {
             {activeTab === 'queue' && (
               <DraftApprovalQueue
                 drafts={pendingDrafts}
+                rules={rules}
                 onRefresh={loadData}
               />
             )}
             {activeTab === 'rules' && (
-              <RulesConfigPanel rules={rules} onRefresh={loadData} />
+              <RulesConfigPanel
+                rules={rules}
+                onRefresh={loadData}
+                showCreateRule
+                onCreateRule={handleCreateRule}
+              />
             )}
             {activeTab === 'history' && (
-              <AlertHistoryTable items={historyAlerts} />
+              <AlertHistoryTable
+                items={historyAlerts}
+                onSendBulkEmail={(items) => void handleSendBulkFromHistory(items)}
+                isSendingBulk={isSendingBulk}
+              />
             )}
           </>
         )}
