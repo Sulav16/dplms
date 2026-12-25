@@ -101,8 +101,8 @@ export interface NewAlertDraftPayload {
   rule_type: string;
   dedup_key: string;
   trigger_context: Record<string, string | number>;
-  recipient_email: string;
-  recipient_phone: string;
+  recipient_email: string | null;
+  recipient_phone: string | null;
   subject: string;
   draft_body: string;
 }
@@ -110,14 +110,20 @@ export interface NewAlertDraftPayload {
 export interface StudentMetricSnapshot {
   student_id: string;
   student_name: string;
-  recipient_email?: string;
-  recipient_phone?: string;
+  period_key?: string;
+  recipient_email?: string | null;
+  recipient_phone?: string | null;
   attendance_pct?: number;
   consecutive_absences?: number;
   avg_marks?: number;
   previous_avg_marks?: number;
+  latest_marks_pct?: number;
+  previous_marks_pct?: number;
   missing_assignments?: number;
+  missing_assignments_count?: number;
   fee_overdue_days?: number;
+  overdue_fee_days?: number;
+  invoice_id?: string;
 }
 
 export interface DashboardMetrics {
