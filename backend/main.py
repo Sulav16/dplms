@@ -5,16 +5,18 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from routers import ai_routing, alerts_reminders, copilot, overview, teacher_studio
+from core.security import configure_security
+from routers import ai_routing, alerts_reminders, copilot, overview, security, teacher_studio
 
 load_dotenv()
 
 app = FastAPI(title="DP LMS API", version="0.1.0")
+configure_security(app)
 
 # Allow local Vite dev server + Vercel deployments (and any custom CORS_ORIGINS env var)
 extra_origins = [
     o.strip()
-    for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
     if o.strip()
 ]
 
@@ -43,7 +45,7 @@ app.include_router(teacher_studio.router, prefix="/api/v1")  # Kshitiz: Teacher 
 app.include_router(alerts_reminders.router)                  # Karuna: Alerts & Reminders
 app.include_router(ai_routing.router)                        # Bijay: AI Routing, Cache & Memory
 # from routers import risk_prediction                        # Suraj (pending)
-# from routers import ai_security                            # Naran (pending)
+app.include_router(security.router)                          # Naran: AI Security & Tenant Isolation
 
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=True)

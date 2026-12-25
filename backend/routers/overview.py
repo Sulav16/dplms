@@ -9,6 +9,7 @@ router = APIRouter(prefix="/api/v1", tags=["overview"])
 # Role names as stored in profiles.role. Change here if your table uses other words.
 STUDENT_ROLE = "student"
 INSTRUCTOR_ROLE = "teacher"
+DETAIL_ALLOWED_ROLES = {"admin", "owner"}
 
 
 def envelope(data, error=None, meta=None) -> dict:
@@ -54,6 +55,12 @@ def overview_details(
     ctx: Context = Depends(get_current_context),
 ):
     meta = {"institute_id": ctx.institute_id, "metric": metric}
+    if ctx.role not in DETAIL_ALLOWED_ROLES:
+        return JSONResponse(
+            status_code=403,
+            content=envelope(None, error="Only admins and owners can view detailed records.", meta=meta),
+        )
+
     q = search.strip()
 
     try:
