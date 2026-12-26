@@ -1,9 +1,12 @@
-import { useEffect, useState } from 'react'
+﻿import { useEffect, useState } from 'react'
+import { Loader2 } from 'lucide-react'
 import type { PageId, Role } from './types'
+import { logoutSession, restoreSession, type AuthSession } from './services/auth'
 import Sidebar from './components/Sidebar'
 import Topbar from './components/Topbar'
 import CopilotDrawer from './components/CopilotDrawer'
 import LandingPage from './pages/LandingPage'
+import LoginPage from './pages/LoginPage'
 import Overview from './pages/Overview'
 import TeacherStudio from './modules/teacher-studio/Index'
 import AlertsReminders from './modules/alerts-reminders/Index'
@@ -23,8 +26,22 @@ const pages: Record<PageId, (props: { role: Role }) => React.JSX.Element> = {
 export default function App() {
   const [inApp, setInApp] = useState<boolean>(() => window.location.hash === '#dashboard')
   const [page, setPage] = useState<PageId>('overview')
-  const [role, setRole] = useState<Role>('admin')
+  const [session, setSession] = useState<AuthSession | null>(null)
+  const [checkingAuth, setCheckingAuth] = useState<boolean>(true)
   const Page = pages[page]
+
+  useEffect(() => {
+    let active = true
+    void restoreSession().then((restored) => {
+      if (active) {
+        setSession(restored)
+        setCheckingAuth(false)
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [])
 
   useEffect(() => {
     const onHashChange = () => {
@@ -52,20 +69,48 @@ export default function App() {
     window.scrollTo({ top: 0 })
   }
 
+  const handleBackHome = () => {
+    setInApp(false)
+    window.location.hash = ''
+    window.scrollTo({ top: 0 })
+  }
+
+  const handleLogout = () => {
+    const token = session?.token ?? null
+    setSession(null)
+    void logoutSession(token)
+  }
+
   if (!inApp) {
     return <LandingPage onEnterApp={handleEnterApp} />
+  }
+
+  if (checkingAuth) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-page text-slate-600">
+        <Loader2 size={22} className="animate-spin text-brand" />
+      </div>
+    )
+  }
+
+  if (!session) {
+    return <LoginPage onSuccess={setSession} onBack={handleBackHome} />
   }
 
   return (
     <div className="flex h-screen bg-page">
       <Sidebar active={page} onNavigate={setPage} />
       <div className="flex min-w-0 flex-1 flex-col">
-        <Topbar role={role} onRoleChange={setRole} />
+        <Topbar
+          role={session.role}
+          instituteId={session.instituteId}
+          onLogout={handleLogout}
+        />
         <main className="flex-1 overflow-y-auto p-6">
-          <Page role={role} />
+          <Page role={session.role} />
         </main>
       </div>
-      <CopilotDrawer role={role} />
+      <CopilotDrawer role={session.role} />
     </div>
   )
 }
