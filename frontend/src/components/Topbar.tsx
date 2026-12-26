@@ -1,12 +1,13 @@
-import { ChevronDown, Search } from 'lucide-react'
+﻿import { LogOut, Search, ShieldCheck } from 'lucide-react'
 import type { Role } from '../types'
 
 interface Props {
   role: Role
-  onRoleChange: (role: Role) => void
+  instituteId: string
+  onLogout: () => void
 }
 
-export default function Topbar({ role, onRoleChange }: Props) {
+export default function Topbar({ role, instituteId, onLogout }: Props) {
   return (
     <header className="flex items-center gap-4 border-b border-line bg-white px-6 py-3.5">
       <div className="relative max-w-md flex-1">
@@ -21,26 +22,22 @@ export default function Topbar({ role, onRoleChange }: Props) {
         />
       </div>
 
-      <div className="ml-auto flex items-center gap-3">
+      <div className="ml-auto flex items-center gap-2.5">
         <span className="rounded-full bg-brand-soft px-3.5 py-1.5 text-sm font-medium text-brand-dark">
-          SULAV
+          {instituteId}
         </span>
-        <div className="relative">
-          <select
-            value={role}
-            onChange={(e) => onRoleChange(e.target.value as Role)}
-            aria-label="Switch role"
-            className="appearance-none rounded-xl border border-line bg-white py-2 pl-3.5 pr-9 text-sm font-medium capitalize text-slate-800 outline-none transition-colors hover:border-slate-300 focus:border-brand cursor-pointer"
-          >
-            <option value="admin">Admin</option>
-            <option value="teacher">Teacher</option>
-            <option value="student">Student</option>
-          </select>
-          <ChevronDown
-            size={15}
-            className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-400"
-          />
-        </div>
+        <span className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-page px-3 py-1.5 text-sm font-medium capitalize text-slate-800">
+          <ShieldCheck size={15} className="text-brand-dark" />
+          {role}
+        </span>
+        <button
+          type="button"
+          onClick={onLogout}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-white px-3 py-1.5 text-sm font-medium text-slate-700 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+        >
+          <LogOut size={15} />
+          Sign out
+        </button>
       </div>
     </header>
   )
