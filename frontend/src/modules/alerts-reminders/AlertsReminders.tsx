@@ -5,32 +5,42 @@ import AlertHistoryTable from './components/AlertHistoryTable';
 import {
   fetchAlertRules,
   fetchAlerts,
-  sendBulkEmails,
+  fetchDashboardMetrics,
 } from './services/alertsService';
-import type { AlertReminderDraft, AlertRule } from './types';
+import type { AlertReminderDraft, AlertRule, DashboardMetrics } from './types';
 
 type TabKey = 'queue' | 'rules' | 'history';
+
+const EMPTY_METRICS: DashboardMetrics = {
+  total: 0,
+  drafts: 0,
+  scheduled: 0,
+  sent: 0,
+  failed: 0,
+  total_recipients: 0,
+};
 
 export default function AlertsReminders() {
   const [activeTab, setActiveTab] = useState<TabKey>('queue');
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [alerts, setAlerts] = useState<AlertReminderDraft[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [metrics, setMetrics] = useState<DashboardMetrics>(EMPTY_METRICS);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [isSendingBulk, setIsSendingBulk] = useState<boolean>(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [rulesData, alertsData] = await Promise.all([
+      const [rulesData, alertsData, metricsData] = await Promise.all([
         fetchAlertRules(),
         fetchAlerts(),
+        fetchDashboardMetrics().catch(() => EMPTY_METRICS),
       ]);
       setRules(rulesData);
       setAlerts(alertsData);
+      setMetrics(metricsData);
     } catch (err) {
-      console.error('Failed to load Alerts & Reminders module:', err);
       setError(
         err instanceof Error
           ? err.message
@@ -45,40 +55,12 @@ export default function AlertsReminders() {
     void loadData();
   }, [loadData]);
 
-  const handleCreateRule = async (ruleInput: Partial<AlertRule>) => {
-    const now = new Date().toISOString();
-    const newRule = {
-      id: `local-rule-${Date.now()}`,
-      institute_id: 'SULAV',
-      rule_type: ruleInput.rule_type ?? 'low_attendance',
-      label: ruleInput.label ?? 'New Rule',
-      threshold_value: ruleInput.threshold_value ?? 75,
-      unit: ruleInput.unit ?? '%',
-      description: ruleInput.description ?? null,
-      is_active: ruleInput.is_active ?? true,
-      updated_by: null,
-      updated_at: now,
-    } as AlertRule;
-
-    setRules((prev) => [newRule, ...prev]);
-  };
-
-  const handleSendBulkFromHistory = async (items: AlertReminderDraft[]) => {
-    if (items.length === 0) return;
-    setIsSendingBulk(true);
-    try {
-      await sendBulkEmails(items);
-      await loadData();
-    } catch (err) {
-      console.error('Bulk email failed:', err);
-      alert('Failed to send bulk emails. Please try again.');
-    } finally {
-      setIsSendingBulk(false);
-    }
-  };
-
-  const pendingDrafts = alerts.filter((a) => a.status === 'pending');
-  const historyAlerts = alerts.filter((a) => a.status !== 'pending');
+  const pendingDrafts = alerts.filter(
+    (a) => a.status === 'pending' || a.status === 'scheduled'
+  );
+  const historyAlerts = alerts.filter(
+    (a) => a.status !== 'pending' && a.status !== 'scheduled'
+  );
 
   return (
     <div className="rounded-xl border border-line bg-white p-6">
@@ -132,6 +114,28 @@ export default function AlertsReminders() {
         </div>
       </div>
 
+      {/* Dashboard Summary Cards */}
+      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        {[
+          { label: 'Total Alerts', value: metrics.total },
+          { label: 'Drafts', value: metrics.drafts },
+          { label: 'Scheduled', value: metrics.scheduled },
+          { label: 'Sent', value: metrics.sent },
+          { label: 'Failed', value: metrics.failed },
+          { label: 'Recipients', value: metrics.total_recipients },
+        ].map((card) => (
+          <div
+            key={card.label}
+            className="rounded-lg border border-line bg-page p-3"
+          >
+            <p className="text-xs text-gray-500">{card.label}</p>
+            <p className="mt-1 text-xl font-semibold text-gray-900">
+              {card.value}
+            </p>
+          </div>
+        ))}
+      </div>
+
       <div className="mt-6">
         {error && (
           <div className="mb-4 flex items-center justify-between rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
@@ -139,7 +143,7 @@ export default function AlertsReminders() {
             <button
               type="button"
               onClick={() => void loadData()}
-              className="rounded-md bg-white px-2.5 py-1 text-xs font-medium text-red-700 shadow-xs hover:bg-red-100"
+              className="rounded-md bg-white px-2.5 py-1 text-xs font-medium text-red-700"
             >
               Retry
             </button>
@@ -160,19 +164,10 @@ export default function AlertsReminders() {
               />
             )}
             {activeTab === 'rules' && (
-              <RulesConfigPanel
-                rules={rules}
-                onRefresh={loadData}
-                showCreateRule
-                onCreateRule={handleCreateRule}
-              />
+              <RulesConfigPanel rules={rules} onRefresh={loadData} />
             )}
             {activeTab === 'history' && (
-              <AlertHistoryTable
-                items={historyAlerts}
-                onSendBulkEmail={(items) => void handleSendBulkFromHistory(items)}
-                isSendingBulk={isSendingBulk}
-              />
+              <AlertHistoryTable items={historyAlerts} />
             )}
           </>
         )}
