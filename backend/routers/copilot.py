@@ -841,19 +841,77 @@ def ask_stream(body: AskRequest, ctx: Context = Depends(get_current_context)):
 
     def event_stream():
         yield _sse({"sources": sources})
-        res = _ask_gemini_fast(
-            prompt,
-            user_id=ctx.role,
-            institute_id=ctx.institute_id,
-            feature="management_copilot",
-        )
+        t_llm = time.perf_counter()
+        emitted = False
+        in_tok = 0
+        out_tok = 0
 
-        print(f"[copilot-stream] total={time.monotonic() - t0:.2f}s model=gemini has_digit={has_digit}")
-        if res.get("ok") and res.get("text"):
-            yield _sse({"chunk": res["text"]})
-        else:
-            yield _sse({"error": "The AI could not answer right now. Please try again."})
+        try:
+            stream = _get_client().models.generate_content_stream(
+                model=MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    thinking_config=types.ThinkingConfig(
+                        thinking_level=types.ThinkingLevel.MINIMAL
+                    ),
+                ),
+            )
+            for chunk in stream:
+                usage = getattr(chunk, "usage_metadata", None)
+                if usage:
+                    in_tok = usage.prompt_token_count or in_tok
+                    out_tok = usage.candidates_token_count or out_tok
+                piece = getattr(chunk, "text", None) or ""
+                if piece:
+                    emitted = True
+                    yield _sse({"chunk": piece})
+
+            if not emitted:
+                raise ValueError("Empty Gemini stream")
+
+            elapsed_ms = int((time.perf_counter() - t_llm) * 1000)
+            cost = round((in_tok * 0.30 + out_tok * 2.50) / 1_000_000, 6)
+
+            def _bg_log():
+                try:
+                    supabase.table("ai_logs").insert({
+                        "institute_id": ctx.institute_id,
+                        "user_id": ctx.role,
+                        "feature": "management_copilot",
+                        "model": f"gemini:{MODEL}",
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "estimated_cost_usd": cost,
+                        "response_time_ms": elapsed_ms,
+                        "status": "success",
+                        "error_message": None,
+                    }).execute()
+                except Exception as log_err:
+                    print(f"[copilot-log] skipped: {log_err}")
+
+            threading.Thread(target=_bg_log, daemon=True).start()
+            print(
+                f"[copilot-stream] total={time.monotonic() - t0:.2f}s "
+                f"llm={elapsed_ms}ms model=gemini-stream has_digit={has_digit}"
+            )
+        except Exception as e:
+            print(f"[copilot-stream] Gemini stream failed ({e}), emitted={emitted}")
+            if not emitted:
+                res = ask_ai(
+                    prompt,
+                    user_id=ctx.role,
+                    institute_id=ctx.institute_id,
+                    feature="management_copilot",
+                )
+                if res.get("ok") and res.get("text"):
+                    yield _sse({"chunk": res["text"]})
+                else:
+                    yield _sse({"error": "The AI could not answer right now. Please try again."})
+            else:
+                yield _sse({"error": "Stream interrupted. Please try again."})
+
         yield _sse({"done": True})
+
 
     return StreamingResponse(
         event_stream(),
