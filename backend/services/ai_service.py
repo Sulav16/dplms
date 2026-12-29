@@ -13,12 +13,15 @@ Usage (multi-tenant multi-provider router):
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
 import hashlib
+import json
 import os
+import random
 import re
 import time
-import random
-from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -351,7 +354,7 @@ def get_user_daily_usage(institute_id: str, user_id: str) -> int:
             .eq("institute_id", institute_id)
             .eq("user_id", user_id)
             .eq("cache_hit", False)
-            .in_("status", ["success", "fallback_success"])
+            .in_("status", ["success", "fallback_success", "aborted"])
             .gte("created_at", start_of_day)
             .execute()
         )
@@ -567,11 +570,12 @@ def _load_sliding_window(
     selected: list[dict[str, str]] = []
     used_tokens = 0
     for row in reversed(rows):
-        msg_tokens = estimate_input_tokens(row["content"])
-        if used_tokens + msg_tokens > budget:
+        room = budget - used_tokens
+        if room <= 0:
             break
-        selected.append({"role": row["role"], "content": row["content"]})
-        used_tokens += msg_tokens
+        content = row["content"][-room * 4:]  # keeps the tail if too long
+        selected.append({"role": row["role"], "content": content})
+        used_tokens += estimate_input_tokens(content)
 
     selected.reverse()
     return selected
@@ -1106,3 +1110,623 @@ def fetch_routing_logs(
 
     res = query.execute()
     return res.data or []
+
+
+# ---------------------------------------------------------------------------
+# Streaming + Mid-Stream Abort & Partial Cost Calculation
+# ---------------------------------------------------------------------------
+
+async def _stream_gemini(
+    model_id: str,
+    prompt: str,
+    history: list[dict[str, str]] | None = None,
+) -> AsyncGenerator[tuple[str, int, int, bool], None]:
+    """Yields (delta_text, tokens_in, tokens_out, truncated) from Gemini."""
+    system_parts = [msg["content"] for msg in (history or []) if msg["role"] == "system"]
+    chat_turns = [msg for msg in (history or []) if msg["role"] in {"user", "assistant"}]
+
+    if chat_turns:
+        contents: Any = [
+            types.Content(
+                role="model" if msg["role"] == "assistant" else "user",
+                parts=[types.Part.from_text(text=msg["content"])],
+            )
+            for msg in chat_turns
+        ]
+        contents.append(
+            types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
+        )
+    else:
+        contents = prompt
+
+    config = types.GenerateContentConfig(
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        system_instruction="\n\n".join(system_parts) if system_parts else None,
+    )
+
+    try:
+        stream = await _get_client().aio.models.generate_content_stream(
+            model=model_id,
+            contents=contents,
+            config=config,
+        )
+        emitted_any = False
+        last_finish = ""
+
+        async for chunk in stream:
+            delta = getattr(chunk, "text", None) or ""
+            candidates = getattr(chunk, "candidates", None) or []
+            if candidates and getattr(candidates[0], "finish_reason", None):
+                last_finish = str(candidates[0].finish_reason)
+            truncated = "MAX_TOKENS" in last_finish.upper()
+
+            usage = getattr(chunk, "usage_metadata", None)
+            tokens_in = int(usage.prompt_token_count or 0) if usage else 0
+            tokens_out = (
+                int((usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0))
+                if usage
+                else 0
+            )
+
+            if delta:
+                emitted_any = True
+            if delta or tokens_in or tokens_out:
+                yield delta, tokens_in, tokens_out, truncated
+
+        if not emitted_any:
+            raise ProviderCallError(
+                f"Empty stream from gemini:{model_id} (finish_reason={last_finish or 'unknown'})",
+                is_token_or_rate_limit="MAX_TOKENS" in last_finish.upper(),
+            )
+    except ProviderCallError:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        msg = str(exc)
+        raise ProviderCallError(
+            msg,
+            is_token_or_rate_limit=_is_token_or_rate_limit_error(msg),
+        ) from exc
+
+
+async def _stream_groq(
+    model_id: str,
+    prompt: str,
+    history: list[dict[str, str]] | None = None,
+) -> AsyncGenerator[tuple[str, int, int, bool], None]:
+    """Yields (delta_text, tokens_in, tokens_out, truncated) from Groq SSE."""
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise ProviderCallError("GROQ_API_KEY is not set in backend/.env")
+
+    messages = [{"role": msg["role"], "content": msg["content"]} for msg in (history or [])]
+    messages.append({"role": "user", "content": prompt})
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model_id,
+        "messages": messages,
+        "max_tokens": MAX_OUTPUT_TOKENS,
+        "stream": True,
+    }
+    timeout = httpx.Timeout(connect=5.0, read=25.0, write=10.0, pool=5.0)
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            async with client.stream(
+                "POST",
+                f"{GROQ_BASE_URL}/chat/completions",
+                headers=headers,
+                json=payload,
+            ) as resp:
+                if resp.status_code >= 400:
+                    detail = (await resp.aread()).decode("utf-8", errors="ignore")[:300]
+                    is_limit = resp.status_code in {413, 429} or _is_token_or_rate_limit_error(detail)
+                    raise ProviderCallError(
+                        f"HTTP {resp.status_code} from groq:{model_id}: {detail}",
+                        is_token_or_rate_limit=is_limit,
+                    )
+
+                emitted_any = False
+                last_finish = ""
+
+                async for raw_line in resp.aiter_lines():
+                    if not raw_line or not raw_line.startswith("data: "):
+                        continue
+                    data_str = raw_line[6:].strip()
+                    if data_str == "[DONE]":
+                        break
+
+                    chunk = json.loads(data_str)
+                    choices = chunk.get("choices") or []
+                    first = choices[0] if choices else {}
+                    if first.get("finish_reason"):
+                        last_finish = str(first["finish_reason"])
+                    truncated = last_finish.lower() == "length"
+
+                    delta = ((first.get("delta") or {}).get("content")) or ""
+                    usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage") or {}
+                    tokens_in = int(usage.get("prompt_tokens") or 0)
+                    tokens_out = int(usage.get("completion_tokens") or 0)
+
+                    if delta:
+                        emitted_any = True
+                    if delta or tokens_in or tokens_out:
+                        yield delta, tokens_in, tokens_out, truncated
+
+                if not emitted_any:
+                    raise ProviderCallError(
+                        f"Empty stream from groq:{model_id} (finish_reason={last_finish or 'unknown'})",
+                        is_token_or_rate_limit=last_finish.lower() == "length",
+                    )
+    except ProviderCallError:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise ProviderCallError(f"Groq stream error: {exc}") from exc
+
+
+def _dispatch_provider_stream(
+    spec: str,
+    prompt: str,
+    history: list[dict[str, str]] | None = None,
+) -> tuple[str, AsyncGenerator[tuple[str, int, int, bool], None]]:
+    provider, model_id = parse_model_spec(spec)
+    if provider == "groq":
+        return provider, _stream_groq(model_id, prompt, history)
+    if provider == "gemini":
+        return provider, _stream_gemini(model_id, prompt, history)
+    raise ProviderCallError(f"Unsupported provider: {provider}")
+
+
+def prepare_chat_stream(
+    identity: AIIdentity,
+    prompt: str,
+    feature: str = "ai_routing",
+    use_cache: bool = True,
+    conversation_id: int | None = None,
+) -> dict[str, Any]:
+    """Runs validation, cache lookup, and quota checks BEFORE StreamingResponse starts.
+    Raises HTTPException(400/429) cleanly just like route_and_generate().
+    """
+    started = time.perf_counter()
+    cleaned = prompt.strip() if prompt else ""
+    p_hash = hash_prompt(cleaned or "empty")
+    est_tokens = estimate_input_tokens(cleaned) if cleaned else 0
+
+    if not cleaned or len(cleaned) > MAX_PROMPT_CHARS or est_tokens > MAX_ESTIMATED_INPUT_TOKENS:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        if not cleaned:
+            reason = "Prompt cannot be empty"
+        elif len(cleaned) > MAX_PROMPT_CHARS:
+            reason = f"Prompt exceeds {MAX_PROMPT_CHARS} characters (~{est_tokens} tokens)"
+        else:
+            reason = (
+                f"Input token limit exceeded (~{est_tokens} > {MAX_ESTIMATED_INPUT_TOKENS} tokens). "
+                "Shorten your prompt and retry."
+            )
+
+        _log_routing_event(
+            identity,
+            feature,
+            error_message=reason,
+            prompt_hash=p_hash,
+            tier=None,
+            model=None,
+            reason=reason,
+            cache_hit=False,
+            fallback_used=False,
+            status="rejected_input",
+            tokens_in=est_tokens,
+            tokens_out=0,
+            latency_ms=latency_ms,
+        )
+        raise HTTPException(status_code=400, detail=reason)
+
+    settings = get_institute_settings(identity.institute_id)
+    daily_limit: int = settings["daily_limit"]
+    mode: str = settings["mode"]
+    used_today = get_user_daily_usage(identity.institute_id, identity.user_id)
+    tier, reason = classify_prompt(cleaned)
+
+    conversation_row = _find_conversation(identity, conversation_id)
+    history: list[dict[str, str]] = []
+    if conversation_row is not None:
+        history = _load_sliding_window(identity, int(conversation_row["id"]), est_tokens)
+
+    effective_use_cache = should_use_cache(
+        cleaned_prompt=cleaned,
+        requested_use_cache=use_cache,
+        has_history=bool(history),
+    )
+
+    # Fast path: cache hit (returns $0.00, does not consume quota)
+    if effective_use_cache:
+        cached = get_cached_response(identity.institute_id, mode, p_hash)
+        if cached:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            cached_model = cached["model"]
+            cached_provider, _ = parse_model_spec(cached_model)
+            cached_tier = cached.get("tier") or tier
+            cache_reason = f"{reason} [mode={mode}, cache_hit]"
+
+            _log_routing_event(
+                identity,
+                feature,
+                prompt_hash=p_hash,
+                tier=cached_tier,
+                model=cached_model,
+                reason=cache_reason,
+                cache_hit=True,
+                fallback_used=False,
+                status="cache_hit",
+                tokens_in=0,
+                tokens_out=0,
+                latency_ms=latency_ms,
+            )
+
+            if conversation_row is None:
+                conversation_row = create_conversation(
+                    identity,
+                    title=normalize_prompt(cleaned)[:60] or None,
+                    feature=feature,
+                )
+
+            _save_conversation_turn(
+                identity=identity,
+                conversation=conversation_row,
+                user_prompt=cleaned,
+                assistant_reply=cached["reply"],
+                tier=cached_tier,
+                model=cached_model,
+                tokens_in=0,
+                tokens_out=0,
+                cost_usd=0.0,
+            )
+
+            return {
+                "cached_payload": {
+                    "type": "done",
+                    "reply": cached["reply"],
+                    "conversation_id": int(conversation_row["id"]),
+                    "institute_id": identity.institute_id,
+                    "user_id": identity.user_id,
+                    "role": identity.role,
+                    "mode": mode,
+                    "tier": cached_tier,
+                    "provider": cached_provider,
+                    "model": cached_model,
+                    "reason": cache_reason,
+                    "cache_hit": True,
+                    "fallback_used": False,
+                    "truncated": False,
+                    "aborted": False,
+                    "tokens_in": 0,
+                    "tokens_out": 0,
+                    "cost_usd": 0.0,
+                    "latency_ms": latency_ms,
+                    "quota_used": used_today,
+                    "quota_limit": daily_limit,
+                }
+            }
+
+    if used_today >= daily_limit:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        quota_reason = f"Daily quota reached ({used_today}/{daily_limit}) for {identity.institute_id}"
+        _log_routing_event(
+            identity,
+            feature,
+            error_message=quota_reason,
+            prompt_hash=p_hash,
+            tier=tier,
+            model=None,
+            reason=quota_reason,
+            cache_hit=False,
+            fallback_used=False,
+            status="quota_exceeded",
+            tokens_in=0,
+            tokens_out=0,
+            latency_ms=latency_ms,
+        )
+        raise HTTPException(status_code=429, detail=quota_reason)
+
+    est_total_input_tokens = est_tokens + sum(
+        estimate_input_tokens(m["content"]) for m in history
+    )
+
+    return {
+        "cached_payload": None,
+        "started": started,
+        "identity": identity,
+        "feature": feature,
+        "cleaned": cleaned,
+        "p_hash": p_hash,
+        "est_total_input_tokens": est_total_input_tokens,
+        "mode": mode,
+        "tier": tier,
+        "reason": reason,
+        "daily_limit": daily_limit,
+        "used_today": used_today,
+        "conversation_row": conversation_row,
+        "history": history,
+        "effective_use_cache": effective_use_cache,
+    }
+
+
+async def stream_prepared_chat(
+    ctx: dict[str, Any],
+    is_disconnected: Callable[[], Awaitable[bool]],
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Streams SSE payloads, supports cross-provider fallback before chunk 1,
+    and bills partial tokens in `finally:` if the user clicks Stop.
+    """
+    if ctx.get("cached_payload") is not None:
+        yield ctx["cached_payload"]
+        return
+
+    started: float = ctx["started"]
+    identity: AIIdentity = ctx["identity"]
+    feature: str = ctx["feature"]
+    cleaned: str = ctx["cleaned"]
+    p_hash: str = ctx["p_hash"]
+    est_total_in: int = ctx["est_total_input_tokens"]
+    mode: str = ctx["mode"]
+    tier: str = ctx["tier"]
+    reason: str = ctx["reason"]
+    daily_limit: int = ctx["daily_limit"]
+    used_today: int = ctx["used_today"]
+    conversation_row: dict[str, Any] | None = ctx["conversation_row"]
+    history: list[dict[str, str]] = ctx["history"]
+    effective_use_cache: bool = ctx["effective_use_cache"]
+
+    candidates = ROUTING_TABLE[mode][tier]
+    errors: list[str] = []
+    limit_failures = 0
+
+    active_spec: str | None = None
+    active_provider: str | None = None
+    active_fallback = False
+    chunks: list[str] = []
+    provider_tokens_in = 0
+    provider_tokens_out = 0
+    truncated = False
+    completed = False
+    aborted = False
+    interrupted: str | None = None
+
+    try:
+        for idx, candidate_spec in enumerate(candidates):
+            active_spec = candidate_spec
+            active_fallback = idx > 0
+            chunks = []
+            provider_tokens_in = 0
+            provider_tokens_out = 0
+            truncated = False
+
+            try:
+                active_provider, gen = _dispatch_provider_stream(
+                    candidate_spec, cleaned, history
+                )
+                async for delta, t_in, t_out, is_trunc in gen:
+                    if await is_disconnected():
+                        aborted = True
+                        return
+
+                    if t_in > 0:
+                        provider_tokens_in = t_in
+                    if t_out > 0:
+                        provider_tokens_out = t_out
+                    truncated = truncated or is_trunc
+
+                    if delta:
+                        # Create thread on first real chunk so failed providers don't create empty threads
+                        if conversation_row is None:
+                            conversation_row = create_conversation(
+                                identity,
+                                title=normalize_prompt(cleaned)[:60] or None,
+                                feature=feature,
+                            )
+
+                        chunks.append(delta)
+                        partial_text = "".join(chunks)
+                        run_in = provider_tokens_in or est_total_in
+                        run_out = provider_tokens_out or estimate_input_tokens(partial_text)
+                        run_cost = estimate_cost_usd(candidate_spec, run_in, run_out)
+
+                        yield {
+                            "type": "delta",
+                            "delta": delta,
+                            "conversation_id": int(conversation_row["id"]),
+                            "tier": tier,
+                            "provider": active_provider,
+                            "model": candidate_spec,
+                            "tokens_in": run_in,
+                            "tokens_out": run_out,
+                            "cost_usd": run_cost,
+                            "quota_used": used_today + 1,
+                            "quota_limit": daily_limit,
+                        }
+
+                # Stream finished normally
+                completed = True
+                reply = "".join(chunks).strip()
+                latency_ms = int((time.perf_counter() - started) * 1000)
+                tokens_in = provider_tokens_in or est_total_in
+                tokens_out = provider_tokens_out or (estimate_input_tokens(reply) if reply else 0)
+                status = "fallback_success" if active_fallback else "success"
+
+                notes = [f"mode={mode}"]
+                if active_fallback:
+                    notes.append(f"fallback from {candidates[0]}")
+                if truncated:
+                    notes.append(f"output capped at {MAX_OUTPUT_TOKENS} tokens")
+                full_reason = f"{reason} [{', '.join(notes)}]"
+
+                cost_usd = _log_routing_event(
+                    identity,
+                    feature,
+                    prompt_hash=p_hash,
+                    tier=tier,
+                    model=candidate_spec,
+                    reason=full_reason,
+                    cache_hit=False,
+                    fallback_used=active_fallback,
+                    status=status,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    latency_ms=latency_ms,
+                )
+
+                if effective_use_cache and not truncated and reply:
+                    save_cached_response(
+                        institute_id=identity.institute_id,
+                        mode=mode,
+                        prompt_hash=p_hash,
+                        tier=tier,
+                        model=candidate_spec,
+                        reply=reply,
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                    )
+
+                if conversation_row is None:
+                    conversation_row = create_conversation(
+                        identity,
+                        title=normalize_prompt(cleaned)[:60] or None,
+                        feature=feature,
+                    )
+
+                _save_conversation_turn(
+                    identity=identity,
+                    conversation=conversation_row,
+                    user_prompt=cleaned,
+                    assistant_reply=reply,
+                    tier=tier,
+                    model=candidate_spec,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost_usd,
+                )
+
+                yield {
+                    "type": "done",
+                    "reply": reply,
+                    "conversation_id": int(conversation_row["id"]),
+                    "institute_id": identity.institute_id,
+                    "user_id": identity.user_id,
+                    "role": identity.role,
+                    "mode": mode,
+                    "tier": tier,
+                    "provider": active_provider,
+                    "model": candidate_spec,
+                    "reason": full_reason,
+                    "cache_hit": False,
+                    "fallback_used": active_fallback,
+                    "truncated": truncated,
+                    "aborted": False,
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                    "cost_usd": cost_usd,
+                    "latency_ms": latency_ms,
+                    "quota_used": used_today + 1,
+                    "quota_limit": daily_limit,
+                }
+                return
+
+            except (asyncio.CancelledError, GeneratorExit):
+                aborted = True
+                raise
+            except ProviderCallError as exc:
+                # Only fall back if nothing has been streamed to the user yet
+                if chunks:
+                    interrupted = str(exc)
+                    yield {"type": "error", "detail": f"Stream interrupted: {exc}"}
+                    return
+                if exc.is_token_or_rate_limit:
+                    limit_failures += 1
+                errors.append(f"{candidate_spec}: {exc}")
+            except Exception as exc:
+                if chunks:
+                    interrupted = str(exc)
+                    yield {"type": "error", "detail": f"Stream interrupted: {exc}"}
+                    return
+                errors.append(f"{candidate_spec}: {exc}")
+
+        # All candidates failed before emitting any tokens
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        err_summary = "; ".join(errors)[:500]
+        all_limited = limit_failures == len(candidates)
+        fail_status = "token_limit_exceeded" if all_limited else "error"
+
+        _log_routing_event(
+            identity,
+            feature,
+            error_message=err_summary,
+            prompt_hash=p_hash,
+            tier=tier,
+            model=candidates[0],
+            reason=f"All candidate models failed ({fail_status}): {err_summary}",
+            cache_hit=False,
+            fallback_used=len(candidates) > 1,
+            status=fail_status,
+            tokens_in=est_total_in,
+            tokens_out=0,
+            latency_ms=latency_ms,
+        )
+        yield {"type": "error", "detail": f"All fallback models failed: {err_summary}"}
+
+    finally:
+        # Runs on user Stop or on a provider failure after text was sent
+        if (aborted or interrupted) and not completed and active_spec:
+            partial_reply = "".join(chunks).strip()
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            tokens_in = provider_tokens_in or est_total_in
+            tokens_out = provider_tokens_out or (
+                estimate_input_tokens(partial_reply) if partial_reply else 0
+            )
+
+            notes = [f"mode={mode}", "stream_interrupted" if interrupted else "aborted_by_user"]
+            if active_fallback:
+                notes.append(f"fallback from {candidates[0]}")
+
+            # Logs partial cost to ai_routing_logs; NEVER caches partial text
+            cost_usd = _log_routing_event(
+                identity,
+                feature,
+                error_message=interrupted[:500] if interrupted else "Stopped by user",
+                prompt_hash=p_hash,
+                tier=tier,
+                model=active_spec,
+                reason=f"{reason} [{', '.join(notes)}]",
+                cache_hit=False,
+                fallback_used=active_fallback,
+                status="error" if interrupted else "aborted",
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                latency_ms=latency_ms,
+            )
+
+            if conversation_row is None:
+                conversation_row = create_conversation(
+                    identity,
+                    title=normalize_prompt(cleaned)[:60] or None,
+                    feature=feature,
+                )
+
+            marker = "*(Response interrupted)*" if interrupted else "*(Stopped by user)*"
+            _save_conversation_turn(
+                identity=identity,
+                conversation=conversation_row,
+                user_prompt=cleaned,
+                assistant_reply=f"{partial_reply}\n\n{marker}".strip(),
+                tier=tier,
+                model=active_spec,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_usd=cost_usd,
+            )

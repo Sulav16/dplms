@@ -19,6 +19,8 @@ export interface ChatTelemetry {
   tokens_in?: number
   tokens_out?: number
   status?: string
+  aborted?: boolean
+  streaming?: boolean
 }
 
 export interface ChatRequestPayload {
@@ -99,3 +101,32 @@ export interface QuotaState {
   used: number
   limit: number
 }
+
+export interface ChatStreamDeltaEvent {
+  type: 'delta'
+  delta: string
+  conversation_id?: number
+  tier?: string
+  provider?: string
+  model?: string
+  tokens_in?: number
+  tokens_out?: number
+  cost_usd?: number
+  quota_used?: number
+  quota_limit?: number
+}
+
+export interface ChatStreamDoneEvent extends ChatResponse {
+  type: 'done'
+  aborted?: boolean
+}
+
+export interface ChatStreamErrorEvent {
+  type: 'error'
+  detail: string
+}
+
+export type ChatStreamEvent =
+  | ChatStreamDeltaEvent
+  | ChatStreamDoneEvent
+  | ChatStreamErrorEvent

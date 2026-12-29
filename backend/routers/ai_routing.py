@@ -4,6 +4,9 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel, Field
+import json
+from fastapi import Request
+from fastapi.responses import StreamingResponse
 
 from core.security import Context, get_current_context, require_role
 from services.ai_service import (
@@ -16,6 +19,8 @@ from services.ai_service import (
     get_user_daily_usage,
     list_conversations,
     route_and_generate,
+    prepare_chat_stream,
+    stream_prepared_chat,
 )
 
 router = APIRouter(prefix="/ai", tags=["AI Routing"])
@@ -55,6 +60,39 @@ def ai_chat(
         feature=body.feature,
         use_cache=body.use_cache,
         conversation_id=body.conversation_id,
+    )
+    
+@router.post("/chat/stream")
+async def ai_chat_stream(
+    req: ChatRequest,
+    request: Request,
+    identity: AIIdentity = Depends(get_ai_identity),
+):
+    ctx = prepare_chat_stream(
+        identity=identity,
+        prompt=req.prompt,
+        feature=req.feature,
+        use_cache=req.use_cache,
+        conversation_id=req.conversation_id,
+    )
+
+    async def sse_events():
+        gen = stream_prepared_chat(ctx, request.is_disconnected)
+        try:
+            async for event in gen:
+                yield f"data: {json.dumps(event)}\n\n"
+        finally:
+            # Forces stream_prepared_chat's finally block to run immediately on Stop
+            await gen.aclose()
+
+    return StreamingResponse(
+        sse_events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
