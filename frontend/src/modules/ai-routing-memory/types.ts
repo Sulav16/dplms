@@ -14,13 +14,12 @@ export interface ChatTelemetry {
   cache_hit?: boolean
   fallback_used?: boolean
   truncated?: boolean
+  aborted?: boolean
   latency_ms?: number
   cost_usd?: number
   tokens_in?: number
   tokens_out?: number
   status?: string
-  aborted?: boolean
-  streaming?: boolean
 }
 
 export interface ChatRequestPayload {
@@ -66,6 +65,7 @@ export interface ConversationMessage {
 
 export interface UiChatMessage extends ConversationMessage {
   telemetry?: ChatTelemetry
+  streaming?: boolean
 }
 
 export interface RoutingLogItem {
