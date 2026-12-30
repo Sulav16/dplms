@@ -14,6 +14,7 @@ export interface ChatTelemetry {
   cache_hit?: boolean
   fallback_used?: boolean
   truncated?: boolean
+  aborted?: boolean
   latency_ms?: number
   cost_usd?: number
   tokens_in?: number
@@ -64,6 +65,7 @@ export interface ConversationMessage {
 
 export interface UiChatMessage extends ConversationMessage {
   telemetry?: ChatTelemetry
+  streaming?: boolean
 }
 
 export interface RoutingLogItem {
@@ -99,3 +101,32 @@ export interface QuotaState {
   used: number
   limit: number
 }
+
+export interface ChatStreamDeltaEvent {
+  type: 'delta'
+  delta: string
+  conversation_id?: number
+  tier?: string
+  provider?: string
+  model?: string
+  tokens_in?: number
+  tokens_out?: number
+  cost_usd?: number
+  quota_used?: number
+  quota_limit?: number
+}
+
+export interface ChatStreamDoneEvent extends ChatResponse {
+  type: 'done'
+  aborted?: boolean
+}
+
+export interface ChatStreamErrorEvent {
+  type: 'error'
+  detail: string
+}
+
+export type ChatStreamEvent =
+  | ChatStreamDeltaEvent
+  | ChatStreamDoneEvent
+  | ChatStreamErrorEvent

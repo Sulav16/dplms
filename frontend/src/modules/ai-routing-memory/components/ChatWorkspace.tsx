@@ -9,6 +9,7 @@ import {
   Loader2,
   Send,
   Sparkles,
+  Square,
   User,
   Zap,
 } from 'lucide-react'
@@ -45,6 +46,7 @@ interface ChatWorkspaceProps {
   quota: QuotaState | null
   onDismissError: () => void
   onSend: (prompt: string, useCache: boolean) => Promise<boolean>
+  onStop: () => void
 }
 
 export function ChatWorkspace({
@@ -57,14 +59,17 @@ export function ChatWorkspace({
   quota,
   onDismissError,
   onSend,
+  onStop,
 }: ChatWorkspaceProps) {
   const [draft, setDraft] = useState('')
   const [useCache, setUseCache] = useState(true)
   const bottomRef = useRef<HTMLDivElement | null>(null)
 
+  const lastMessageLength = messages[messages.length - 1]?.content.length ?? 0
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages.length, sending])
+    bottomRef.current?.scrollIntoView({ behavior: sending ? 'auto' : 'smooth' })
+  }, [messages.length, lastMessageLength, sending])
 
   const hasHistory = messages.length > 0
   const windowSplitIndex =
@@ -97,6 +102,7 @@ export function ChatWorkspace({
 
   function renderTelemetryPills(msg: UiChatMessage) {
     const t: ChatTelemetry = msg.telemetry ?? {
+      tier: msg.tier ?? undefined,
       model: msg.model ?? undefined,
       tokens_in: msg.tokens_in ?? undefined,
       tokens_out: msg.tokens_out ?? undefined,
@@ -108,18 +114,26 @@ export function ChatWorkspace({
     const costLabel = formatCost(t.cost_usd)
 
     const hasAny =
+      msg.streaming ||
       t.tier ||
       t.model ||
       t.latency_ms !== undefined ||
       costLabel !== null ||
       t.cache_hit ||
       t.fallback_used ||
-      t.truncated
+      t.truncated ||
+      t.aborted
 
     if (!hasAny) return null
 
     return (
       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+        {msg.streaming && (
+          <span className="inline-flex items-center gap-1 rounded-full border border-brand/30 bg-brand-soft px-2 py-0.5 font-medium text-brand">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            Streaming
+          </span>
+        )}
         {t.tier && (
           <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium ${tierClass}`}>
             <Layers className="h-3 w-3" />
@@ -143,6 +157,11 @@ export function ChatWorkspace({
             Fallback
           </span>
         )}
+        {t.aborted && (
+          <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 font-medium text-amber-700">
+            Stopped
+          </span>
+        )}
         {t.truncated && (
           <span className="inline-flex items-center rounded-full border border-red-200 bg-red-50 px-2 py-0.5 font-medium text-red-700">
             Truncated
@@ -157,7 +176,7 @@ export function ChatWorkspace({
         {costLabel !== null && (
           <span className="inline-flex items-center gap-1 rounded-full border border-line bg-white px-2 py-0.5 text-gray-500">
             <DollarSign className="h-3 w-3" />
-            {costLabel}
+            {msg.streaming ? `~${costLabel}` : costLabel}
           </span>
         )}
         {(typeof t.tokens_in === 'number' || typeof t.tokens_out === 'number') && (
@@ -267,7 +286,16 @@ export function ChatWorkspace({
                             : 'border border-line bg-page text-gray-900'
                         }`}
                       >
-                        {isUser ? msg.content : <MarkdownMessage content={msg.content} />}
+                        {isUser ? (
+                          msg.content
+                        ) : msg.streaming && !msg.content ? (
+                          <div className="flex items-center gap-2 text-xs text-gray-500">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" />
+                            Routing prompt...
+                          </div>
+                        ) : (
+                          <MarkdownMessage content={msg.content} />
+                        )}
                       </div>
                       {!isUser && renderTelemetryPills(msg)}
                     </div>
@@ -281,18 +309,6 @@ export function ChatWorkspace({
                 </div>
               )
             })}
-
-            {sending && (
-              <div className="flex items-start gap-2.5">
-                <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
-                  <Bot className="h-4 w-4" />
-                </div>
-                <div className="flex items-center gap-2 rounded-xl border border-line bg-page px-3.5 py-2.5 text-xs text-gray-500">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" />
-                  Routing prompt...
-                </div>
-              </div>
-            )}
             <div ref={bottomRef} />
           </div>
         )}
@@ -334,14 +350,25 @@ export function ChatWorkspace({
             disabled={sending}
             className="max-h-36 flex-1 resize-none bg-transparent px-1.5 py-1 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none disabled:opacity-60"
           />
-          <button
-            type="submit"
-            disabled={sending || !draft.trim()}
-            className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-sm font-medium text-white transition hover:bg-brand-dark disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
-          >
-            {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-            Send
-          </button>
+          {sending ? (
+            <button
+              type="button"
+              onClick={onStop}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-red-600 px-3.5 text-sm font-medium text-white transition hover:bg-red-700 cursor-pointer"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!draft.trim()}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-brand px-3.5 text-sm font-medium text-white transition hover:bg-brand-dark disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+            >
+              <Send className="h-4 w-4" />
+              Send
+            </button>
+          )}
         </div>
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-gray-500">
           <label className="inline-flex items-center gap-1.5 cursor-pointer">

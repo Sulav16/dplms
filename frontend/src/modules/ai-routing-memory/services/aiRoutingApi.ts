@@ -3,6 +3,7 @@ import type {
   AiSettingsResponse,
   ChatRequestPayload,
   ChatResponse,
+  ChatStreamEvent,
   ConversationMessage,
   ConversationSummary,
   RoutingLogItem,
@@ -105,6 +106,107 @@ export function sendChatMessage(payload: ChatRequestPayload, identity: AiIdentit
       conversation_id: payload.conversation_id ?? null,
     }),
   })
+}
+
+export async function streamChatMessage(
+  payload: ChatRequestPayload,
+  identity: AiIdentity,
+  onEvent: (event: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  let res: Response
+  try {
+    res = await fetch(`${API_URL}/ai/chat/stream`, {
+      method: 'POST',
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'X-Institute-Id': identity.instituteId,
+        'X-User-Id': identity.userId,
+        'X-User-Role': identity.role,
+      },
+      body: JSON.stringify({
+        prompt: payload.prompt,
+        feature: payload.feature ?? 'ai_routing',
+        use_cache: payload.use_cache ?? true,
+        conversation_id: payload.conversation_id ?? null,
+      }),
+    })
+  } catch (err) {
+    if (
+      signal?.aborted ||
+      (err instanceof DOMException && err.name === 'AbortError') ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      throw err
+    }
+    throw new AiApiError(`Cannot reach the backend at ${API_URL}. Is FastAPI running?`, 0)
+  }
+
+  if (!res.ok) {
+    const text = await res.text()
+    let parsed: unknown = null
+    if (text) {
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        parsed = null
+      }
+    }
+    throw new AiApiError(extractErrorMessage(parsed, res.status), res.status)
+  }
+
+  if (!res.body) {
+    throw new AiApiError('Streaming response body is unavailable.', 0)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  const dispatchBlock = (block: string) => {
+    const dataLines = block
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart())
+    if (dataLines.length === 0) return
+
+    const raw = dataLines.join('\n').trim()
+    if (!raw) return
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return
+    }
+    if (isRecord(parsed) && typeof parsed.type === 'string') {
+      onEvent(parsed as unknown as ChatStreamEvent)
+    }
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+      const blocks = buffer.split('\n\n')
+      buffer = blocks.pop() ?? ''
+
+      for (const block of blocks) {
+        dispatchBlock(block)
+      }
+    }
+
+    buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
+    if (buffer.trim()) {
+      dispatchBlock(buffer)
+    }
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 export async function listConversations(identity: AiIdentity, limit = 50) {
